@@ -6,12 +6,13 @@ use std::{
 
 use crossterm::{
 	event::{
-		self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEventKind, KeyModifiers,
-		MouseEventKind
+		self, DisableMouseCapture, EnableMouseCapture, Event, EventStream, KeyCode, KeyEventKind,
+		KeyModifiers, MouseEventKind
 	},
 	execute,
 	terminal::{EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode}
 };
+use futures_util::stream::StreamExt as _;
 use ratatui::{
 	Frame, Terminal,
 	backend::CrosstermBackend,
@@ -632,6 +633,153 @@ impl<'a> PickerState<'a> {
 	}
 }
 
+enum PickerStep {
+	Continue,
+	Cancel,
+	Selected(PathBuf)
+}
+
+fn process_picker_event(
+	terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
+	state: &mut PickerState<'_>,
+	ev: &Event
+) -> io::Result<PickerStep> {
+	match ev {
+		Event::Key(key) => {
+			if key.kind == KeyEventKind::Release {
+				return Ok(PickerStep::Continue);
+			}
+			match key.code {
+				KeyCode::Esc => return Ok(PickerStep::Cancel),
+				KeyCode::Char('c' | 'C') if key.modifiers.contains(KeyModifiers::CONTROL) =>
+					return Ok(PickerStep::Cancel),
+				KeyCode::Tab | KeyCode::BackTab => state.switch_tab(),
+				KeyCode::Enter if key.modifiers.contains(KeyModifiers::ALT) => {
+					if let Some(idx) = state.selected_reading_source_idx() {
+						open_reading_in_browser(state, idx);
+					}
+				}
+				KeyCode::Enter => match state.tab {
+					PickerTab::Recent => {
+						if let Some(item) = state.recent_results.get(state.selected) {
+							return Ok(PickerStep::Selected(item.path.clone()));
+						}
+					}
+					PickerTab::ReadingList => {
+						if let Some(idx) = state.selected_reading_source_idx() {
+							if state.reading_items[idx].kind == ResourceKind::BrowserPreferred {
+								open_reading_in_browser(state, idx);
+							} else if let Some(pdf_path) =
+								fetch_reading_for_tdf(terminal, state, idx, false)?
+							{
+								return Ok(PickerStep::Selected(pdf_path));
+							}
+						}
+					}
+				},
+				KeyCode::Char('o' | 'O') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+					if let Some(idx) = state.selected_reading_source_idx() {
+						open_reading_in_browser(state, idx);
+					}
+				}
+				KeyCode::Char('r' | 'R') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+					if let Some(idx) = state.selected_reading_source_idx()
+						&& let Some(pdf_path) = fetch_reading_for_tdf(terminal, state, idx, true)?
+					{
+						return Ok(PickerStep::Selected(pdf_path));
+					}
+				}
+				KeyCode::Char('x' | 'X') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+					state.toggle_selected_reading_checked();
+				}
+				KeyCode::Char('a' | 'A') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+					state.archive_selected_reading();
+				}
+				KeyCode::Char('d' | 'D') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+					state.archive_all_read_items();
+				}
+				KeyCode::Char(' ')
+					if state.tab == PickerTab::ReadingList && state.query.is_empty() =>
+				{
+					state.toggle_selected_reading_checked();
+				}
+				KeyCode::Char('h' | 'H') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+					if state.tab == PickerTab::ReadingList {
+						state.hide_completed = !state.hide_completed;
+						state.selected = 0;
+						state.scroll_offset = 0;
+						state.status_msg = Some((
+							StatusKind::Info,
+							if state.hide_completed {
+								"Hiding completed [x] items".into()
+							} else {
+								"Showing all items".into()
+							}
+						));
+						state.rebuild();
+					}
+				}
+				KeyCode::Up => state.move_selection(-1),
+				KeyCode::Down => state.move_selection(1),
+				KeyCode::PageUp => state.move_selection(-10),
+				KeyCode::PageDown => state.move_selection(10),
+				KeyCode::Char('k' | 'p') if key.modifiers.contains(KeyModifiers::CONTROL) =>
+					state.move_selection(-1),
+				KeyCode::Char('j' | 'n') if key.modifiers.contains(KeyModifiers::CONTROL) =>
+					state.move_selection(1),
+				KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+					state.query.clear();
+					state.selected = 0;
+					state.scroll_offset = 0;
+					state.status_msg = None;
+					state.rebuild();
+				}
+				KeyCode::Char('w') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+					let trimmed = state.query.trim_end().len();
+					state.query.truncate(trimmed);
+					if let Some(last_space) = state.query.rfind(char::is_whitespace) {
+						state.query.truncate(last_space + 1);
+					} else {
+						state.query.clear();
+					}
+					state.selected = 0;
+					state.scroll_offset = 0;
+					state.status_msg = None;
+					state.rebuild();
+				}
+				KeyCode::Backspace => {
+					if state.query.pop().is_some() {
+						state.selected = 0;
+						state.scroll_offset = 0;
+						state.status_msg = None;
+						state.rebuild();
+					}
+				}
+				KeyCode::Char(c)
+					if !key.modifiers.intersects(
+						KeyModifiers::CONTROL | KeyModifiers::SUPER | KeyModifiers::ALT
+					) =>
+				{
+					state.query.push(c);
+					state.selected = 0;
+					state.scroll_offset = 0;
+					state.status_msg = None;
+					state.rebuild();
+				}
+				_ => ()
+			}
+		}
+		Event::Mouse(mouse) => match mouse.kind {
+			MouseEventKind::ScrollUp => state.move_selection(-1),
+			MouseEventKind::ScrollDown => state.move_selection(1),
+			_ => ()
+		},
+		_ => ()
+	}
+
+	Ok(PickerStep::Continue)
+}
+
 /// Runs the interactive startup fuzzy picker (Recent PDFs + Reading List) and returns the local
 /// PDF path to open in `tdf`, or `None` if the user exited.
 pub fn pick_recent_file(
@@ -676,139 +824,45 @@ pub fn pick_recent_file(
 
 	loop {
 		terminal.draw(|frame| state.render(frame))?;
+		let ev = event::read()?;
+		match process_picker_event(&mut terminal, &mut state, &ev)? {
+			PickerStep::Continue => (),
+			PickerStep::Cancel => return Ok(None),
+			PickerStep::Selected(path) => return Ok(Some(path))
+		}
+	}
+}
 
-		match event::read()? {
-			Event::Key(key) => {
-				if key.kind == KeyEventKind::Release {
-					continue;
-				}
-				match key.code {
-					KeyCode::Esc => return Ok(None),
-					KeyCode::Char('c' | 'C') if key.modifiers.contains(KeyModifiers::CONTROL) =>
-						return Ok(None),
-					KeyCode::Tab | KeyCode::BackTab => state.switch_tab(),
-					KeyCode::Enter if key.modifiers.contains(KeyModifiers::ALT) => {
-						if let Some(idx) = state.selected_reading_source_idx() {
-							open_reading_in_browser(&mut state, idx);
-						}
-					}
-					KeyCode::Enter => match state.tab {
-						PickerTab::Recent => {
-							if let Some(item) = state.recent_results.get(state.selected) {
-								return Ok(Some(item.path.clone()));
-							}
-						}
-						PickerTab::ReadingList => {
-							if let Some(idx) = state.selected_reading_source_idx() {
-								if state.reading_items[idx].kind == ResourceKind::BrowserPreferred {
-									open_reading_in_browser(&mut state, idx);
-								} else if let Some(pdf_path) =
-									fetch_reading_for_tdf(&mut terminal, &mut state, idx, false)?
-								{
-									return Ok(Some(pdf_path));
-								}
-							}
-						}
-					},
-					KeyCode::Char('o' | 'O') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-						if let Some(idx) = state.selected_reading_source_idx() {
-							open_reading_in_browser(&mut state, idx);
-						}
-					}
-					KeyCode::Char('r' | 'R') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-						if let Some(idx) = state.selected_reading_source_idx()
-							&& let Some(pdf_path) =
-								fetch_reading_for_tdf(&mut terminal, &mut state, idx, true)?
-						{
-							return Ok(Some(pdf_path));
-						}
-					}
-					KeyCode::Char('x' | 'X') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-						state.toggle_selected_reading_checked();
-					}
-					KeyCode::Char('a' | 'A') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-						state.archive_selected_reading();
-					}
-					KeyCode::Char('d' | 'D') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-						state.archive_all_read_items();
-					}
-					KeyCode::Char(' ')
-						if state.tab == PickerTab::ReadingList && state.query.is_empty() =>
-					{
-						state.toggle_selected_reading_checked();
-					}
-					KeyCode::Char('h' | 'H') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-						if state.tab == PickerTab::ReadingList {
-							state.hide_completed = !state.hide_completed;
-							state.selected = 0;
-							state.scroll_offset = 0;
-							state.status_msg = Some((
-								StatusKind::Info,
-								if state.hide_completed {
-									"Hiding completed [x] items".into()
-								} else {
-									"Showing all items".into()
-								}
-							));
-							state.rebuild();
-						}
-					}
-					KeyCode::Up => state.move_selection(-1),
-					KeyCode::Down => state.move_selection(1),
-					KeyCode::PageUp => state.move_selection(-10),
-					KeyCode::PageDown => state.move_selection(10),
-					KeyCode::Char('k' | 'p') if key.modifiers.contains(KeyModifiers::CONTROL) =>
-						state.move_selection(-1),
-					KeyCode::Char('j' | 'n') if key.modifiers.contains(KeyModifiers::CONTROL) =>
-						state.move_selection(1),
-					KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-						state.query.clear();
-						state.selected = 0;
-						state.scroll_offset = 0;
-						state.status_msg = None;
-						state.rebuild();
-					}
-					KeyCode::Char('w') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-						let trimmed = state.query.trim_end().len();
-						state.query.truncate(trimmed);
-						if let Some(last_space) = state.query.rfind(char::is_whitespace) {
-							state.query.truncate(last_space + 1);
-						} else {
-							state.query.clear();
-						}
-						state.selected = 0;
-						state.scroll_offset = 0;
-						state.status_msg = None;
-						state.rebuild();
-					}
-					KeyCode::Backspace => {
-						if state.query.pop().is_some() {
-							state.selected = 0;
-							state.scroll_offset = 0;
-							state.status_msg = None;
-							state.rebuild();
-						}
-					}
-					KeyCode::Char(c)
-						if !key.modifiers.intersects(
-							KeyModifiers::CONTROL | KeyModifiers::SUPER | KeyModifiers::ALT
-						) =>
-					{
-						state.query.push(c);
-						state.selected = 0;
-						state.scroll_offset = 0;
-						state.status_msg = None;
-						state.rebuild();
-					}
-					_ => ()
-				}
-			}
-			Event::Mouse(mouse) => match mouse.kind {
-				MouseEventKind::ScrollUp => state.move_selection(-1),
-				MouseEventKind::ScrollDown => state.move_selection(1),
-				_ => ()
-			},
-			_ => ()
+/// Runs the fuzzy picker inside an already-running `tdf` session, reusing its `Terminal` and
+/// `EventStream` with zero terminal flicker.
+pub async fn pick_recent_file_in_viewer(
+	terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
+	ev_stream: &mut EventStream,
+	entries: &[RecentEntry],
+	reading_list_path: Option<&Path>,
+	initial_tab: PickerTab
+) -> io::Result<Option<PathBuf>> {
+	let reading_items = reading_list_path
+		.and_then(|p| reading_list::load_reading_list(p).ok())
+		.unwrap_or_default();
+
+	let mut state = PickerState::new(
+		entries,
+		reading_list_path.map(Path::to_path_buf),
+		reading_items,
+		initial_tab
+	);
+
+	loop {
+		terminal.draw(|frame| state.render(frame))?;
+		let Some(ev) = ev_stream.next().await else {
+			return Ok(None);
+		};
+		let ev = ev?;
+		match process_picker_event(terminal, &mut state, &ev)? {
+			PickerStep::Continue => (),
+			PickerStep::Cancel => return Ok(None),
+			PickerStep::Selected(path) => return Ok(Some(path))
 		}
 	}
 }

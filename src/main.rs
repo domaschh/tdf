@@ -241,18 +241,9 @@ async fn inner_main() -> Result<(), WrappedErr> {
 		}
 	};
 
-	let path = file
+	let mut path = file
 		.canonicalize()
 		.map_err(|e| WrappedErr(format!("Cannot canonicalize provided file: {e}").into()))?;
-
-	let initial_page = if flags.no_resume {
-		0
-	} else {
-		state_store
-			.as_ref()
-			.and_then(|store| store.load_page(&path))
-			.unwrap_or(0)
-	};
 
 	if flags.terminal_colors && (flags.black_color.is_some() || flags.white_color.is_some()) {
 		return Err(WrappedErr(
@@ -337,39 +328,6 @@ async fn inner_main() -> Result<(), WrappedErr> {
 		None
 	};
 
-	let (watch_to_render_tx, render_rx) = flume::unbounded();
-	let to_renderer = watch_to_render_tx.clone();
-
-	let (render_tx, tui_rx) = flume::unbounded();
-	let watch_to_tui_tx = render_tx.clone();
-
-	let mut watcher = notify::recommended_watcher(on_notify_ev(
-		watch_to_tui_tx,
-		watch_to_render_tx,
-		path.file_name()
-			.ok_or_else(|| WrappedErr("Path does not have a last component??".into()))?
-			.to_owned(),
-		flags
-			.reload_delay
-			.map_or(DEFAULT_DEBOUNCE_DELAY, Duration::from_millis)
-	))
-	.map_err(|e| WrappedErr(format!("Couldn't start watching the provided file: {e}").into()))?;
-
-	// So we have to watch the parent directory of the file that we are interested in because the
-	// `notify` library works on inodes, and if the file is deleted, that inode is gone as well,
-	// and then the notify library just gives up on trying to watch for the file reappearing. Imo
-	// they should start watching the parent directory if the file is deleted, and then wait for it
-	// to reappear and then begin watching it again, but whatever. It seems they've made their
-	// opinion on this clear
-	// (https://github.com/notify-rs/notify/issues/113#issuecomment-281836995) so whatever, guess
-	// we have to do this annoying workaround.
-	watcher
-		.watch(
-			path.parent().expect("The root directory is not a PDF"),
-			RecursiveMode::NonRecursive
-		)
-		.map_err(|e| WrappedErr(format!("Can't watch the provided file: {e}").into()))?;
-
 	let mut window_size = window_size().map_err(|e| {
 		WrappedErr(format!("Can't get your current terminal window size: {e}").into())
 	})?;
@@ -421,78 +379,22 @@ async fn inner_main() -> Result<(), WrappedErr> {
 			e => Err(WrappedErr(format!("Couldn't get the necessary information to set up images: {e}").into()))
 		})?;
 
-	// then we want to spawn off the rendering task
-	// We need to use the thread::spawn API so that this exists in a thread not owned by tokio,
-	// since the methods we call in `start_rendering` will panic if called in an async context
 	let prerender = flags
 		.prerender
 		.and_then(NonZeroUsize::new)
 		.map_or(PrerenderLimit::All, PrerenderLimit::Limited);
 
-	let file_path = path.clone();
-	let initial_invert = flags.invert;
-	let initial_max_wide = flags.max_wide;
-	std::thread::spawn(move || {
-		renderer::start_rendering(
-			&file_path,
-			render_tx,
-			render_rx,
-			cell_height_px,
-			cell_width_px,
-			prerender,
-			colors,
-			initial_page,
-			initial_invert,
-			initial_max_wide
-		)
-	});
-
 	let font_size = picker.font_size();
 	let kb_enhanced = supports_keyboard_enhancement().unwrap_or(false);
 
 	let mut ev_stream = crossterm::event::EventStream::new();
-
-	let (to_converter, from_main) = flume::unbounded();
-	let (to_main, from_converter) = flume::unbounded();
-
 	let is_kitty = picker.protocol_type() == ProtocolType::Kitty;
-
 	let shms_work = is_kitty && do_shms_work(&mut ev_stream).await;
-
-	tokio::spawn(run_conversion_loop(
-		to_main,
-		from_main,
-		picker,
-		20,
-		shms_work,
-		initial_page
-	));
-
-	let file_name = path.file_name().map_or_else(
-		|| "Unknown file".into(),
-		|n| n.to_string_lossy().to_string()
-	);
-	let live_state = Arc::new(RwLock::new(LiveViewerState::new(
-		path.clone(),
-		file_name.clone(),
-		initial_page
-	)));
-	let (remote_tx, remote_rx) = flume::unbounded();
-	let ipc_handle = ipc::start_default_server(live_state.clone(), remote_tx);
-
-	let tui = Tui::new(
-		file_name,
-		flags.max_wide,
-		flags.r_to_l,
-		is_kitty,
-		initial_page
-	);
 
 	let backend = CrosstermBackend::new(std::io::stdout());
 	let mut term = Terminal::new(backend).map_err(|e| {
 		WrappedErr(format!("Couldn't set up crossterm's terminal backend: {e}").into())
 	})?;
-	// term.skip_diff(true);
 
 	enable_raw_mode().map_err(|e| {
 		WrappedErr(
@@ -510,63 +412,177 @@ async fn inner_main() -> Result<(), WrappedErr> {
 		set_keyboard_enhancement_enabled(true);
 	}
 
-	if is_kitty {
-		run_action(
-			Action::Delete(DeleteConfig {
-				effect: ClearOrDelete::Delete,
-				which: WhichToDelete::IdRange(NonZeroU32::new(1).unwrap()..=NonZeroU32::MAX)
-			}),
-			&mut ev_stream
+	let mut fullscreen = flags.fullscreen;
+	let mut current_invert = flags.invert;
+	let mut current_max_wide = flags.max_wide;
+	let mut first_open = true;
+
+	loop {
+		let initial_page = if first_open && flags.no_resume {
+			0
+		} else {
+			state_store
+				.as_ref()
+				.and_then(|store| store.load_page(&path))
+				.unwrap_or(0)
+		};
+		first_open = false;
+
+		let (watch_to_render_tx, render_rx) = flume::unbounded();
+		let to_renderer = watch_to_render_tx.clone();
+
+		let (render_tx, tui_rx) = flume::unbounded();
+		let watch_to_tui_tx = render_tx.clone();
+
+		let mut watcher = notify::recommended_watcher(on_notify_ev(
+			watch_to_tui_tx,
+			watch_to_render_tx,
+			path.file_name()
+				.ok_or_else(|| WrappedErr("Path does not have a last component??".into()))?
+				.to_owned(),
+			flags
+				.reload_delay
+				.map_or(DEFAULT_DEBOUNCE_DELAY, Duration::from_millis)
+		))
+		.map_err(|e| WrappedErr(format!("Couldn't start watching the provided file: {e}").into()))?;
+
+		// So we have to watch the parent directory of the file that we are interested in because the
+		// `notify` library works on inodes, and if the file is deleted, that inode is gone as well,
+		// and then the notify library just gives up on trying to watch for the file reappearing.
+		watcher
+			.watch(
+				path.parent().expect("The root directory is not a PDF"),
+				RecursiveMode::NonRecursive
+			)
+			.map_err(|e| WrappedErr(format!("Can't watch the provided file: {e}").into()))?;
+
+		// We need to use the thread::spawn API so that this exists in a thread not owned by tokio,
+		// since the methods we call in `start_rendering` will panic if called in an async context
+		let file_path = path.clone();
+		let render_invert = current_invert;
+		let render_max_wide = current_max_wide;
+		std::thread::spawn(move || {
+			renderer::start_rendering(
+				&file_path,
+				render_tx,
+				render_rx,
+				cell_height_px,
+				cell_width_px,
+				prerender,
+				colors,
+				initial_page,
+				render_invert,
+				render_max_wide
+			)
+		});
+
+		let (to_converter, from_main) = flume::unbounded();
+		let (to_main, from_converter) = flume::unbounded();
+
+		tokio::spawn(run_conversion_loop(
+			to_main,
+			from_main,
+			picker.clone(),
+			20,
+			shms_work,
+			initial_page
+		));
+
+		let file_name = path.file_name().map_or_else(
+			|| "Unknown file".into(),
+			|n| n.to_string_lossy().to_string()
+		);
+		let live_state = Arc::new(RwLock::new(LiveViewerState::new(
+			path.clone(),
+			file_name.clone(),
+			initial_page
+		)));
+		let (remote_tx, remote_rx) = flume::unbounded();
+		let ipc_handle = ipc::start_default_server(live_state.clone(), remote_tx);
+
+		let tui = Tui::new(
+			file_name,
+			current_max_wide,
+			flags.r_to_l,
+			is_kitty,
+			initial_page
+		);
+
+		if is_kitty {
+			run_action(
+				Action::Delete(DeleteConfig {
+					effect: ClearOrDelete::Delete,
+					which: WhichToDelete::IdRange(NonZeroU32::new(1).unwrap()..=NonZeroU32::MAX)
+				}),
+				&mut ev_stream
+			)
+			.await
+			.map_err(|e| {
+				WrappedErr(format!("Couldn't delete all previous images from memory: {e}").into())
+			})?;
+		}
+
+		let main_area = Tui::main_layout(&term.get_frame(), fullscreen);
+		to_renderer
+			.send(RenderNotif::Area(main_area.page_area))
+			.map_err(|e| {
+				WrappedErr(
+					format!("Couldn't inform the rendering thread of the available area: {e}")
+						.into()
+				)
+			})?;
+
+		let tui_rx = tui_rx.into_stream();
+		let from_converter = from_converter.into_stream();
+		let remote_rx = remote_rx.into_stream();
+
+		let exit = enter_redraw_loop(
+			&mut ev_stream,
+			to_renderer,
+			tui_rx,
+			to_converter,
+			from_converter,
+			remote_rx,
+			&mut fullscreen,
+			&mut current_invert,
+			&mut current_max_wide,
+			tui,
+			&mut term,
+			main_area,
+			font_size,
+			state_store.as_ref(),
+			reading_list_path.as_deref(),
+			&path,
+			&live_state
 		)
 		.await
 		.map_err(|e| {
-			WrappedErr(format!("Couldn't delete all previous images from memory: {e}").into())
+			WrappedErr(
+				format!(
+					"An unexpected error occurred while communicating between different parts of tdf: {e}"
+				)
+				.into()
+			)
 		})?;
+
+		drop(ipc_handle);
+		drop(watcher);
+
+		match exit {
+			LoopExit::Quit => break,
+			LoopExit::SwitchFile(next_file) => {
+				path = next_file.canonicalize().unwrap_or(next_file);
+			}
+		}
 	}
 
-	let fullscreen = flags.fullscreen;
-	let main_area = Tui::main_layout(&term.get_frame(), fullscreen);
-	to_renderer
-		.send(RenderNotif::Area(main_area.page_area))
-		.map_err(|e| {
-			WrappedErr(
-				format!("Couldn't inform the rendering thread of the available area: {e}").into()
-			)
-		})?;
-
-	let tui_rx = tui_rx.into_stream();
-	let from_converter = from_converter.into_stream();
-	let remote_rx = remote_rx.into_stream();
-
-	enter_redraw_loop(
-		ev_stream,
-		to_renderer,
-		tui_rx,
-		to_converter,
-		from_converter,
-		remote_rx,
-		fullscreen,
-		tui,
-		&mut term,
-		main_area,
-		font_size,
-		state_store.as_ref(),
-		&path,
-		&live_state
-	)
-	.await
-	.map_err(|e| {
-		WrappedErr(
-			format!(
-				"An unexpected error occurred while communicating between different parts of tdf: {e}"
-			)
-			.into()
-		)
-	})?;
-
-	drop(ipc_handle);
 	drop(maybe_logger);
 	Ok(())
+}
+
+enum LoopExit {
+	Quit,
+	SwitchFile(PathBuf)
 }
 
 fn run_ctl_command(
@@ -766,21 +782,24 @@ fn save_position(
 // oh shut up clippy who cares
 #[expect(clippy::too_many_arguments)]
 async fn enter_redraw_loop(
-	mut ev_stream: EventStream,
+	ev_stream: &mut EventStream,
 	to_renderer: Sender<RenderNotif>,
 	mut tui_rx: RecvStream<'_, Result<RenderInfo, RenderError>>,
 	to_converter: Sender<ConverterMsg>,
 	mut from_converter: RecvStream<'_, Result<ConvertedPage, RenderError>>,
 	mut remote_rx: RecvStream<'_, RemoteCommand>,
-	mut fullscreen: bool,
+	fullscreen: &mut bool,
+	current_invert: &mut bool,
+	current_max_wide: &mut Option<NonZeroUsize>,
 	mut tui: Tui,
 	term: &mut Terminal<CrosstermBackend<Stdout>>,
 	mut main_area: tdf::tui::RenderLayout,
 	font_size: FontSize,
 	state_store: Option<&StateStore>,
+	reading_list_path: Option<&Path>,
 	doc_path: &Path,
 	live_state: &Arc<RwLock<LiveViewerState>>
-) -> Result<(), Box<dyn Error>> {
+) -> Result<LoopExit, Box<dyn Error>> {
 	let mut kitty_z_idx = i32::MIN;
 	let mut last_saved_page = None;
 
@@ -799,7 +818,36 @@ async fn enter_redraw_loop(
 						InputAction::Redraw => (),
 						InputAction::QuitApp => {
 							save_position(state_store, doc_path, tui.page, &mut last_saved_page);
-							return Ok(());
+							return Ok(LoopExit::Quit);
+						}
+						InputAction::OpenFilePicker => {
+							save_position(state_store, doc_path, tui.page, &mut last_saved_page);
+							if tui.is_kitty() {
+								let _ = display_kitty_images(
+									KittyDisplay::ClearImages,
+									ev_stream,
+									&mut kitty_z_idx
+								)
+								.await;
+							}
+							let recent = state_store
+								.map(StateStore::recent_entries)
+								.unwrap_or_default();
+							if let Some(chosen) = recent_picker::pick_recent_file_in_viewer(
+								term,
+								ev_stream,
+								&recent,
+								reading_list_path,
+								PickerTab::Recent
+							)
+							.await?
+							{
+								let canonical = chosen.canonicalize().unwrap_or(chosen);
+								if canonical != doc_path {
+									return Ok(LoopExit::SwitchFile(canonical));
+								}
+							}
+							tui.mark_needs_redraw();
 						}
 						InputAction::JumpingToPage(page) => {
 							save_position(state_store, doc_path, page, &mut last_saved_page);
@@ -831,10 +879,14 @@ async fn enter_redraw_loop(
 						InputAction::RequestTextIndex => {
 							to_renderer.send(RenderNotif::IndexText)?;
 						}
-						InputAction::Invert => to_renderer.send(RenderNotif::Invert)?,
+						InputAction::Invert => {
+							*current_invert = !*current_invert;
+							to_renderer.send(RenderNotif::Invert)?;
+						}
 						InputAction::Rotate => to_renderer.send(RenderNotif::Rotate)?,
-						InputAction::Fullscreen => fullscreen = !fullscreen,
+						InputAction::Fullscreen => *fullscreen = !*fullscreen,
 						InputAction::SetMaxWide(max_wide) => {
+							*current_max_wide = max_wide;
 							to_renderer.send(RenderNotif::SwitchFitOrFill(tdf::FitOrFill::Fit))?;
 							to_renderer.send(RenderNotif::SetMaxWide(max_wide))?;
 						}
@@ -914,7 +966,7 @@ async fn enter_redraw_loop(
 			},
 		};
 
-		let new_area = Tui::main_layout(&term.get_frame(), fullscreen);
+		let new_area = Tui::main_layout(&term.get_frame(), *fullscreen);
 		if new_area != main_area {
 			main_area = new_area;
 			to_renderer.send(RenderNotif::Area(main_area.page_area))?;
@@ -927,8 +979,7 @@ async fn enter_redraw_loop(
 				to_display = tui.render(f, &main_area, font_size);
 			})?;
 
-			let maybe_err =
-				display_kitty_images(to_display, &mut ev_stream, &mut kitty_z_idx).await;
+			let maybe_err = display_kitty_images(to_display, ev_stream, &mut kitty_z_idx).await;
 
 			if let Ok(mut s) = live_state.write() {
 				s.current_page = tui.page;

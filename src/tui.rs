@@ -768,6 +768,15 @@ impl Tui {
 		self.last_render.rect = Rect::default();
 	}
 
+	pub fn mark_needs_redraw(&mut self) {
+		self.last_render.rect = Rect::default();
+	}
+
+	#[must_use]
+	pub const fn is_kitty(&self) -> bool {
+		self.is_kitty
+	}
+
 	pub fn set_toc(&mut self, toc: Vec<TocEntry>) {
 		self.toc = toc;
 		if self.popup.is_some() {
@@ -941,6 +950,19 @@ impl Tui {
 				match key.code {
 					KeyCode::Char('c' | 'C') if key.modifiers.contains(KeyModifiers::CONTROL) =>
 						Some(InputAction::QuitApp),
+					KeyCode::Char('p' | 'P')
+						if key.modifiers.intersects(
+							KeyModifiers::SUPER
+								| KeyModifiers::META
+								| KeyModifiers::HYPER
+								| KeyModifiers::CONTROL
+						) =>
+						Some(InputAction::OpenFilePicker),
+					KeyCode::Char('o' | 'O')
+						if key.modifiers.intersects(
+							KeyModifiers::SUPER | KeyModifiers::META | KeyModifiers::HYPER
+						) =>
+						Some(InputAction::OpenFilePicker),
 					KeyCode::Char('e' | 'E')
 						if key.modifiers.intersects(
 							KeyModifiers::SUPER
@@ -1113,6 +1135,7 @@ impl Tui {
 							Some(InputAction::SwitchRenderZoom(f_or_f))
 						}
 						'o' if can_zoom => self.update_zoom(Zoom::step_in),
+						'p' | 'o' => Some(InputAction::OpenFilePicker),
 						'O' if can_zoom => self.update_zoom(Zoom::step_out),
 						'L' if can_zoom => self.update_zoom(|z| z.pan(Direction::Right)),
 						'H' if can_zoom => self.update_zoom(|z| z.pan(Direction::Left)),
@@ -2112,6 +2135,8 @@ cmd+e, ctrl+e, e:
     Fuzzy search contents / outline (Tab switches to whole-PDF search)
 cmd+f, ctrl+f:
     Fuzzy search across whole PDF
+cmd+p, ctrl+p, cmd+o, p, o:
+    Switch PDF (fuzzy Recent PDFs & Reading List picker)
 cmd+[, cmd+], [, ], ctrl+o:
     Go back/forward in page history
 /:
@@ -2152,6 +2177,7 @@ pub enum InputAction {
 	JumpAndSearch { page: usize, term: String },
 	Search(String),
 	RequestTextIndex,
+	OpenFilePicker,
 	QuitApp,
 	Invert,
 	Rotate,
@@ -2413,6 +2439,15 @@ mod tests {
 		assert_eq!(
 			tui.page_constraints.max_wide, None,
 			"0 resets max_wide to auto"
+		);
+
+		assert!(
+			matches!(tui.handle_event(&key('p')), Some(InputAction::OpenFilePicker)),
+			"p should open recent/reading picker from inside tdf"
+		);
+		assert!(
+			matches!(tui.handle_event(&key('o')), Some(InputAction::OpenFilePicker)),
+			"o (when not zoomed) should open recent/reading picker from inside tdf"
 		);
 	}
 }

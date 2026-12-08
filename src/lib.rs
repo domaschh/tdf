@@ -17,7 +17,7 @@ pub fn keyboard_enhancement_enabled() -> bool {
 	KEYBOARD_ENHANCEMENT_ENABLED.load(Ordering::Relaxed)
 }
 
-#[derive(PartialEq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub enum PrerenderLimit {
 	All,
 	Limited(NonZeroUsize)
