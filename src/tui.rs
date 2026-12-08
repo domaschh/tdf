@@ -162,7 +162,8 @@ pub enum BottomMessage {
 	Error(String),
 	Input(InputCommand),
 	Reloaded,
-	Resumed(usize)
+	Resumed(usize),
+	Status(String)
 }
 
 pub enum InputCommand {
@@ -911,7 +912,8 @@ impl Tui {
 				)
 			}
 			BottomMessage::Reloaded => ("Document was reloaded!".into(), Color::Blue),
-			BottomMessage::Resumed(page) => (format!("Resumed at page {page}").into(), Color::Blue)
+			BottomMessage::Resumed(page) => (format!("Resumed at page {page}").into(), Color::Blue),
+			BottomMessage::Status(msg) => (msg.as_str().into(), Color::Blue)
 		};
 
 		let span = Span::styled(msg_str, Style::new().fg(color));
@@ -1114,6 +1116,11 @@ impl Tui {
 						'G' if can_zoom => self.update_zoom(Zoom::pan_top),
 						'0' if can_zoom => self.update_zoom(Zoom::pan_left),
 						'$' if can_zoom => self.update_zoom(Zoom::pan_right),
+						'm' => Some(self.cycle_max_wide()),
+						'1' => Some(self.set_max_wide(NonZeroUsize::new(1))),
+						'2' => Some(self.set_max_wide(NonZeroUsize::new(2))),
+						'3' => Some(self.set_max_wide(NonZeroUsize::new(3))),
+						'0' => Some(self.set_max_wide(None)),
 						'r' => Some(InputAction::Rotate),
 						_ => None
 					},
@@ -1280,10 +1287,34 @@ impl Tui {
 			// mark that we need to re-render the images
 			self.last_render.rect = Rect::default();
 			self.page = page;
-			if matches!(self.bottom_msg, BottomMessage::Resumed(_)) {
+			if matches!(
+				self.bottom_msg,
+				BottomMessage::Resumed(_) | BottomMessage::Status(_)
+			) {
 				self.set_msg(MessageSetting::Pop);
 			}
 		}
+	}
+
+	fn set_max_wide(&mut self, max_wide: Option<NonZeroUsize>) -> InputAction {
+		self.page_constraints.max_wide = max_wide;
+		self.last_render.rect = Rect::default();
+		let msg = match max_wide.map(NonZeroUsize::get) {
+			None => "Layout: auto pages side-by-side".into(),
+			Some(1) => "Layout: 1 page".into(),
+			Some(n) => format!("Layout: up to {n} pages side-by-side")
+		};
+		self.set_msg(MessageSetting::Some(BottomMessage::Status(msg)));
+		InputAction::Redraw
+	}
+
+	fn cycle_max_wide(&mut self) -> InputAction {
+		let next = match self.page_constraints.max_wide.map(NonZeroUsize::get) {
+			Some(1) => NonZeroUsize::new(2),
+			Some(2) => None,
+			None | Some(_) => NonZeroUsize::new(1)
+		};
+		self.set_max_wide(next)
 	}
 
 	fn go_back(&mut self) -> Option<InputAction> {
@@ -2084,6 +2115,8 @@ i:
     Toggle transparent dark mode
 f:
     Remove borders/fullscreen
+m, 1/2/3/0:
+    Set pages side-by-side (cycle with 'm', or 1/2/3/0 for auto)
 ?:
     Show this page
 ctrl+z:
@@ -2322,6 +2355,50 @@ mod tests {
 			tui.handle_event(&key(KeyCode::Char(']'), KeyModifiers::SUPER))
 				.is_none(),
 			"forward history should clear after branching to a new page"
+		);
+	}
+
+	#[test]
+	fn max_wide_can_be_changed_live() {
+		let mut tui = Tui::new("book.pdf".into(), None, false, false, 0);
+		let key = |c| {
+			Event::Key(KeyEvent {
+				code: KeyCode::Char(c),
+				modifiers: KeyModifiers::NONE,
+				kind: KeyEventKind::Press,
+				state: KeyEventState::NONE
+			})
+		};
+
+		assert_eq!(tui.page_constraints.max_wide, None, "starts in auto mode");
+		tui.handle_event(&key('m'));
+		assert_eq!(
+			tui.page_constraints.max_wide.map(NonZeroUsize::get),
+			Some(1),
+			"first m switches to 1 page"
+		);
+		tui.handle_event(&key('m'));
+		assert_eq!(
+			tui.page_constraints.max_wide.map(NonZeroUsize::get),
+			Some(2),
+			"second m switches to 2 pages"
+		);
+		tui.handle_event(&key('m'));
+		assert_eq!(
+			tui.page_constraints.max_wide, None,
+			"third m returns to auto"
+		);
+
+		tui.handle_event(&key('3'));
+		assert_eq!(
+			tui.page_constraints.max_wide.map(NonZeroUsize::get),
+			Some(3),
+			"3 sets max_wide to 3"
+		);
+		tui.handle_event(&key('0'));
+		assert_eq!(
+			tui.page_constraints.max_wide, None,
+			"0 resets max_wide to auto"
 		);
 	}
 }
