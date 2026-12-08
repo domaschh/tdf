@@ -5,9 +5,9 @@ use std::{
 };
 
 use crate::{
-	ipc,
+	fuzzy, ipc,
 	json::{self, JsonValue},
-	pdf_query
+	pdf_query, reading_list
 };
 
 const SUPPORTED_PROTOCOL_VERSION: &str = "2024-11-05";
@@ -90,7 +90,7 @@ pub fn handle_jsonrpc_message(raw: &str) -> Option<JsonValue> {
 					),
 					(
 						"instructions",
-						"Inspect and navigate the user's live `tdf` terminal PDF viewer. Call `get_current_view` to read what the user is currently looking at, `render_page` to visually inspect diagrams/figures/equations, `search_pdf` to fuzzy-search the document, and `jump_to_page` or `highlight_search` to navigate the viewer.".into()
+						"Inspect and navigate the user's live `tdf` terminal PDF viewer, and manage their reading list (add articles/PDFs, mark read, and archive completed items). Call `get_current_view` to read what the user is currently looking at, `render_page` to visually inspect diagrams/figures/equations, `search_pdf` to fuzzy-search the document, `jump_to_page` or `highlight_search` to navigate the viewer, and `reading_list_*` tools to manage the user's reading list.".into()
 					)
 				])
 			))
@@ -430,6 +430,208 @@ fn dispatch_tool(name: &str, args: Option<&JsonValue>) -> JsonValue {
 				))
 			}
 		}
+		"reading_list_get" => {
+			let Some(path) = reading_list::resolve_or_default_reading_list_path(None) else {
+				return tool_error("Could not resolve reading list path");
+			};
+			let items = if path.is_file() {
+				match reading_list::load_reading_list(&path) {
+					Ok(list) => list,
+					Err(e) => return tool_error(&format!("Failed to load reading list: {e}"))
+				}
+			} else {
+				Vec::new()
+			};
+
+			let status_filter = args
+				.and_then(|a| a.get("status"))
+				.and_then(JsonValue::as_str)
+				.unwrap_or("all");
+			let query = args
+				.and_then(|a| a.get("query"))
+				.and_then(JsonValue::as_str)
+				.map(str::trim)
+				.filter(|q| !q.is_empty());
+			let include_archived = args
+				.and_then(|a| a.get("include_archived"))
+				.and_then(JsonValue::as_bool)
+				.unwrap_or(false);
+
+			let mut filtered: Vec<(i32, &reading_list::ReadingItem)> = items
+				.iter()
+				.filter(|item| match status_filter {
+					"unread" => !item.checked,
+					"done" | "read" => item.checked,
+					_ => true
+				})
+				.filter_map(|item| match query {
+					Some(q) => {
+						let combined = format!("{} {} {}", item.title, item.section, item.url);
+						fuzzy::fuzzy_match_title(q, &item.title)
+							.map(|m| (m.score + 50, item))
+							.or_else(|| {
+								fuzzy::fuzzy_match_title(q, &combined).map(|m| (m.score, item))
+							})
+					}
+					None => Some((0, item))
+				})
+				.collect();
+
+			if query.is_some() {
+				filtered.sort_by_key(|a| std::cmp::Reverse(a.0));
+			}
+
+			let mut out = format!(
+				"Reading list: {} ({} matching / {} total)\n",
+				path.display(),
+				filtered.len(),
+				items.len()
+			);
+			for (_, item) in filtered {
+				let box_str = if item.checked { "[x]" } else { "[ ]" };
+				let cached_str = if item.cached_pdf.is_some() {
+					" (cached)"
+				} else {
+					""
+				};
+				let _ = writeln!(
+					out,
+					"- {box_str} [{}] {} ({}){} — {}",
+					item.kind.badge(),
+					item.title,
+					item.section,
+					cached_str,
+					item.url
+				);
+			}
+
+			if include_archived {
+				let archive_path = reading_list::archive_path_for(&path);
+				if archive_path.is_file()
+					&& let Ok(archived) = reading_list::load_reading_list(&archive_path)
+				{
+					let _ = writeln!(
+						out,
+						"\nArchive: {} ({} items)",
+						archive_path.display(),
+						archived.len()
+					);
+					for item in archived {
+						let _ = writeln!(out, "- [x] {} — {}", item.title, item.url);
+					}
+				}
+			}
+
+			tool_text_ok(out)
+		}
+		"reading_list_add" => {
+			let Some(path) = reading_list::resolve_or_default_reading_list_path(None) else {
+				return tool_error("Could not resolve reading list path");
+			};
+			let Some(title) = args
+				.and_then(|a| a.get("title"))
+				.and_then(JsonValue::as_str)
+			else {
+				return tool_error("Missing required 'title' parameter");
+			};
+			let Some(url) = args.and_then(|a| a.get("url")).and_then(JsonValue::as_str) else {
+				return tool_error("Missing required 'url' parameter");
+			};
+			let section = args
+				.and_then(|a| a.get("section"))
+				.and_then(JsonValue::as_str);
+
+			match reading_list::add_item(&path, title, url, section) {
+				Ok(added) => tool_text_ok(format!(
+					"Added '{}' [{}] to '{}' under section '{}' ({}).",
+					added.title,
+					added.kind.badge(),
+					path.display(),
+					added.section,
+					added.url
+				)),
+				Err(e) => tool_error(&e)
+			}
+		}
+		"reading_list_mark" => {
+			let Some(path) = reading_list::resolve_reading_list_path(None) else {
+				return tool_error("No reading list file found");
+			};
+			let items = match reading_list::load_reading_list(&path) {
+				Ok(list) => list,
+				Err(e) => return tool_error(&format!("Failed to load reading list: {e}"))
+			};
+			let Some(query) = args
+				.and_then(|a| a.get("url").or_else(|| a.get("query")))
+				.and_then(JsonValue::as_str)
+			else {
+				return tool_error("Provide 'query' (title) or 'url' to identify the item");
+			};
+			let done = args
+				.and_then(|a| a.get("done"))
+				.and_then(JsonValue::as_bool)
+				.unwrap_or(true);
+
+			let Some(found) = reading_list::find_item(&items, query) else {
+				return tool_error(&format!("No reading list item matched '{query}'"));
+			};
+			match reading_list::set_checked(&path, found.line_index, done) {
+				Ok(new_state) => tool_text_ok(format!(
+					"Marked '{}' as {} in {}.",
+					found.title,
+					if new_state { "read [x]" } else { "unread [ ]" },
+					path.display()
+				)),
+				Err(e) => tool_error(&format!("Failed to update reading list: {e}"))
+			}
+		}
+		"reading_list_archive" => {
+			let Some(path) = reading_list::resolve_reading_list_path(None) else {
+				return tool_error("No reading list file found");
+			};
+			let target_query = args
+				.and_then(|a| a.get("url").or_else(|| a.get("query")))
+				.and_then(JsonValue::as_str)
+				.map(str::trim)
+				.filter(|s| !s.is_empty());
+
+			if let Some(q) = target_query {
+				let items = match reading_list::load_reading_list(&path) {
+					Ok(list) => list,
+					Err(e) => return tool_error(&format!("Failed to load reading list: {e}"))
+				};
+				let Some(found) = reading_list::find_item(&items, q) else {
+					return tool_error(&format!("No reading list item matched '{q}'"));
+				};
+				match reading_list::archive_item(&path, found.line_index) {
+					Ok((item, archive_path)) => tool_text_ok(format!(
+						"Archived '{}' to {}.",
+						item.title,
+						archive_path.display()
+					)),
+					Err(e) => tool_error(&e)
+				}
+			} else {
+				match reading_list::archive_all_read(&path) {
+					Ok((archived, archive_path)) => {
+						if archived.is_empty() {
+							tool_text_ok("No checked [x] items to archive.".into())
+						} else {
+							let mut out = format!(
+								"Archived {} read item(s) to {}:\n",
+								archived.len(),
+								archive_path.display()
+							);
+							for item in archived {
+								let _ = writeln!(out, "- {}", item.title);
+							}
+							tool_text_ok(out)
+						}
+					}
+					Err(e) => tool_error(&e)
+				}
+			}
+		}
 		unknown => tool_error(&format!("Unknown tool '{unknown}'"))
 	}
 }
@@ -598,6 +800,81 @@ fn tool_definitions() -> JsonValue {
 				)
 			],
 			&["query"]
+		),
+		tool_def(
+			"reading_list_get",
+			"List or fuzzy-search items in the user's tdf Markdown reading list (blogs, articles, PDFs) with read/unread status and sections.",
+			vec![
+				(
+					"query",
+					schema_prop("string", "Optional fuzzy filter across title, section, and URL.")
+				),
+				(
+					"status",
+					schema_prop(
+						"string",
+						"Filter by status: 'all' (default), 'unread', or 'done'."
+					)
+				),
+				(
+					"include_archived",
+					schema_prop(
+						"boolean",
+						"If true, also include previously archived articles."
+					)
+				)
+			],
+			&[]
+		),
+		tool_def(
+			"reading_list_add",
+			"Add a new blog post, article, or PDF URL to the user's tdf reading list so it immediately appears in tdf's Reading List picker.",
+			vec![
+				("title", schema_prop("string", "Human-readable title of the article or PDF.")),
+				("url", schema_prop("string", "HTTP(S) URL of the article or PDF.")),
+				(
+					"section",
+					schema_prop(
+						"string",
+						"Optional section name (matches an existing '##' heading like 'CPU', 'Rust', 'Low-Latency', 'Concurrency', 'Quant', or creates a new section; defaults to 'Inbox')."
+					)
+				)
+			],
+			&["title", "url"]
+		),
+		tool_def(
+			"reading_list_mark",
+			"Mark an item in the user's tdf reading list as read ([x]) or unread ([ ]).",
+			vec![
+				(
+					"query",
+					schema_prop("string", "Fuzzy title query to match the item.")
+				),
+				(
+					"url",
+					schema_prop("string", "Exact URL of the item (alternative to query).")
+				),
+				(
+					"done",
+					schema_prop("boolean", "true to mark read [x] (default), false to mark unread [ ].")
+				)
+			],
+			&[]
+		),
+		tool_def(
+			"reading_list_archive",
+			"Archive read articles out of the active tdf reading list into the sibling *_ARCHIVE.md file. Pass query/url to archive one specific item, or omit both to archive all checked [x] items.",
+			vec![
+				(
+					"query",
+					schema_prop("string", "Optional fuzzy title query to archive a single item.")
+				),
+				(
+					"url",
+					schema_prop("string", "Optional exact URL to archive a single item.")
+				)
+			],
+			&[]
 		)
 	])
 }
@@ -636,6 +913,6 @@ mod tests {
 			.and_then(|r| r.get("tools"))
 			.and_then(JsonValue::as_array)
 			.expect("tools/list should return tools array");
-		assert_eq!(tools.len(), 8, "should expose all 8 MCP tools");
+		assert_eq!(tools.len(), 12, "should expose all 12 MCP tools");
 	}
 }

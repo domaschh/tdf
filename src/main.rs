@@ -52,7 +52,9 @@ use tdf::{
 	kitty::{
 		DisplayErr, DisplayErrSource, KittyDisplay, display_kitty_images, do_shms_work, run_action
 	},
-	mcp, pdf_query, recent_picker,
+	mcp, pdf_query,
+	reading_list,
+	recent_picker::{self, PickerTab},
 	renderer::{
 		self, ColorScheme, MUPDF_BLACK, MUPDF_WHITE, RenderError, RenderInfo, RenderNotif
 	},
@@ -149,6 +151,10 @@ async fn inner_main() -> Result<(), WrappedErr> {
 		optional -l,--last
 		/// Start at page 1 instead of resuming where you left off
 		optional --no-resume
+		/// Open the fuzzy picker directly on the Reading List tab
+		optional -B,--blogs
+		/// Path to a Markdown reading list file (defaults to $TDF_READING_LIST or ~/.config/tdf/reading_list.md)
+		optional --reading-list reading_list: PathBuf
 		/// Run as an MCP (Model Context Protocol) stdio server for AI agents
 		optional --mcp
 		/// Query or control a running tdf instance:
@@ -173,7 +179,12 @@ async fn inner_main() -> Result<(), WrappedErr> {
 	}
 
 	if let Some(ctl_action) = flags.ctl.as_deref() {
-		return run_ctl_command(ctl_action, flags.pid, flags.file.as_deref());
+		return run_ctl_command(
+			ctl_action,
+			flags.pid,
+			flags.file.as_deref(),
+			flags.reading_list.as_deref()
+		);
 	}
 
 	if flags.last && flags.file.is_some() {
@@ -183,6 +194,8 @@ async fn inner_main() -> Result<(), WrappedErr> {
 	}
 
 	let state_store = StateStore::default_location();
+	let reading_list_path =
+		reading_list::resolve_reading_list_path(flags.reading_list.as_deref());
 
 	let file = if flags.last {
 		state_store
@@ -193,15 +206,21 @@ async fn inner_main() -> Result<(), WrappedErr> {
 				WrappedErr("No previously opened PDF found to resume with --last".into())
 			})?
 	} else if let Some(file) = flags.file {
-		file
+		if let Some(url) = file.to_str().filter(|s| reading_list::is_http_url(s)) {
+			eprintln!("Fetching and preparing PDF for {url}...");
+			reading_list::fetch_or_render_pdf(url, url, false)
+				.map_err(|e| WrappedErr(format!("Failed to open URL {url}: {e}").into()))?
+		} else {
+			file
+		}
 	} else {
 		let recent = state_store
 			.as_ref()
 			.map(StateStore::recent_entries)
 			.unwrap_or_default();
-		if recent.is_empty() {
+		if recent.is_empty() && reading_list_path.is_none() {
 			return Err(WrappedErr(
-				"No recent PDFs found. Open a file with `tdf ./my_example_pdf.pdf` first.".into()
+				"No recent PDFs or reading list found. Open a file with `tdf ./my_example_pdf.pdf` first.".into()
 			));
 		}
 		if !std::io::stdin().is_terminal() || !std::io::stdout().is_terminal() {
@@ -209,8 +228,13 @@ async fn inner_main() -> Result<(), WrappedErr> {
 				"Please specify the file to open, e.g. `tdf ./my_example_pdf.pdf`, or pass `--last` to reopen the last viewed file".into()
 			));
 		}
-		match recent_picker::pick_recent_file(&recent)
-			.map_err(|e| WrappedErr(format!("Couldn't open recent PDFs picker: {e}").into()))?
+		let initial_tab = if flags.blogs {
+			PickerTab::ReadingList
+		} else {
+			PickerTab::Recent
+		};
+		match recent_picker::pick_recent_file(&recent, reading_list_path.as_deref(), initial_tab)
+			.map_err(|e| WrappedErr(format!("Couldn't open PDF / reading list picker: {e}").into()))?
 		{
 			Some(chosen) => chosen,
 			None => return Ok(())
@@ -543,7 +567,12 @@ async fn inner_main() -> Result<(), WrappedErr> {
 	Ok(())
 }
 
-fn run_ctl_command(action: &str, pid: Option<u32>, arg: Option<&Path>) -> Result<(), WrappedErr> {
+fn run_ctl_command(
+	action: &str,
+	pid: Option<u32>,
+	arg: Option<&Path>,
+	reading_list_override: Option<&Path>
+) -> Result<(), WrappedErr> {
 	let arg_str = arg.and_then(Path::to_str);
 
 	match action {
@@ -637,9 +666,77 @@ fn run_ctl_command(action: &str, pid: Option<u32>, arg: Option<&Path>) -> Result
 			}
 			Ok(())
 		}
+		"reading-list" => {
+			let path = reading_list::resolve_reading_list_path(reading_list_override)
+				.ok_or_else(|| WrappedErr("No reading list file found".into()))?;
+			let items = reading_list::load_reading_list(&path)
+				.map_err(|e| WrappedErr(format!("Failed to load reading list: {e}").into()))?;
+			for item in items {
+				if let Some(q) = arg_str
+					&& tdf::fuzzy::fuzzy_match_title(q, &format!("{} {}", item.title, item.section))
+						.is_none()
+				{
+					continue;
+				}
+				let box_str = if item.checked { "[x]" } else { "[ ]" };
+				println!(
+					"{box_str} [{}] {} ({}) — {}",
+					item.kind.badge(),
+					item.title,
+					item.section,
+					item.url
+				);
+			}
+			Ok(())
+		}
+		"reading-add" => {
+			let spec = arg_str.ok_or_else(|| {
+				WrappedErr("Usage: tdf --ctl reading-add \"<title>|<url>|[section]\"".into())
+			})?;
+			let mut parts = spec.splitn(3, '|');
+			let (Some(title), Some(url)) = (parts.next(), parts.next()) else {
+				return Err(WrappedErr(
+					"Usage: tdf --ctl reading-add \"<title>|<url>|[section]\"".into()
+				));
+			};
+			let section = parts.next();
+			let path = reading_list::resolve_or_default_reading_list_path(reading_list_override)
+				.ok_or_else(|| WrappedErr("Could not determine reading list path".into()))?;
+			let added = reading_list::add_item(&path, title, url, section)
+				.map_err(|e| WrappedErr(e.into()))?;
+			println!(
+				"Added '{}' under '{}' in {}",
+				added.title,
+				added.section,
+				path.display()
+			);
+			Ok(())
+		}
+		"reading-archive" => {
+			let path = reading_list::resolve_reading_list_path(reading_list_override)
+				.ok_or_else(|| WrappedErr("No reading list file found".into()))?;
+			if let Some(q) = arg_str.filter(|s| !s.is_empty() && *s != "all") {
+				let items = reading_list::load_reading_list(&path)
+					.map_err(|e| WrappedErr(format!("Failed to load reading list: {e}").into()))?;
+				let found = reading_list::find_item(&items, q)
+					.ok_or_else(|| WrappedErr(format!("No reading list item matched '{q}'").into()))?;
+				let (item, archive_path) = reading_list::archive_item(&path, found.line_index)
+					.map_err(|e| WrappedErr(e.into()))?;
+				println!("Archived '{}' -> {}", item.title, archive_path.display());
+			} else {
+				let (archived, archive_path) =
+					reading_list::archive_all_read(&path).map_err(|e| WrappedErr(e.into()))?;
+				println!(
+					"Archived {} read item(s) -> {}",
+					archived.len(),
+					archive_path.display()
+				);
+			}
+			Ok(())
+		}
 		other => Err(WrappedErr(
 			format!(
-				"Unknown --ctl action '{other}'. Supported actions: status, list, text, toc, search, image, goto, highlight"
+				"Unknown --ctl action '{other}'. Supported actions: status, list, text, toc, search, image, goto, highlight, reading-list, reading-add, reading-archive"
 			)
 			.into()
 		))

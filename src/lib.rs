@@ -30,6 +30,7 @@ pub mod json;
 pub mod kitty;
 pub mod mcp;
 pub mod pdf_query;
+pub mod reading_list;
 pub mod recent_picker;
 pub mod renderer;
 pub mod skip;
