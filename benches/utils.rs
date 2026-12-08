@@ -109,7 +109,8 @@ pub fn start_rendering_loop(
 			tdf::PrerenderLimit::All,
 			ColorScheme::standard(black, white),
 			0,
-			false
+			false,
+			None
 		)
 	});
 

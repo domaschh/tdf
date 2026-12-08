@@ -21,6 +21,7 @@ pub enum RenderNotif {
 	PageNeedsReRender(usize),
 	Search(String),
 	SwitchFitOrFill(FitOrFill),
+	SetMaxWide(Option<NonZeroUsize>),
 	IndexText,
 	Reload,
 	Invert,
@@ -139,7 +140,8 @@ pub fn start_rendering(
 	prerender: PrerenderLimit,
 	colors: ColorScheme,
 	initial_page: usize,
-	initial_invert: bool
+	initial_invert: bool,
+	initial_max_wide: Option<NonZeroUsize>
 ) -> Result<(), SendError<Result<RenderInfo, RenderError>>> {
 	// We want this outside of 'reload so that if the doc reloads, the search term that somebody
 	// set will still get highlighted in the reloaded doc
@@ -153,6 +155,7 @@ pub fn start_rendering(
 	let mut rotate = RotateDirection::Deg0;
 	let mut preserved_area = None;
 	let mut fit_or_fill = FitOrFill::Fit;
+	let mut max_wide = initial_max_wide;
 	let mut start_point = initial_page;
 	let mut index_text_requested = false;
 
@@ -257,6 +260,10 @@ pub fn start_rendering(
 
 			let area_w = f32::from(area.width) * f32::from(col_w);
 			let area_h = f32::from(area.height) * f32::from(col_h);
+			let page_area_w = match max_wide {
+				Some(n) => area_w / (n.get() as f32),
+				None => area_w
+			};
 
 			// what we do with a notif is the same regardless of if we're in the middle of
 			// rendering the list of pages or we're all done
@@ -280,6 +287,14 @@ pub fn start_rendering(
 							if f_or_f != fit_or_fill {
 								fit_or_fill = f_or_f;
 								fill_default(&mut rendered, n_pages.get());
+								continue 'render_pages;
+							},
+						RenderNotif::SetMaxWide(new_max) =>
+							if new_max != max_wide {
+								max_wide = new_max;
+								for page in &mut rendered {
+									page.successful = false;
+								}
 								continue 'render_pages;
 							},
 						RenderNotif::JumpToPage(page) => {
@@ -433,7 +448,7 @@ pub fn start_rendering(
 					colors,
 					fit_or_fill,
 					rotate,
-					(area_w, area_h)
+					(page_area_w, area_h)
 				) {
 					// If that fn returned Some, that means it needed to be re-rendered for some
 					// reason or another, so we're sending it here

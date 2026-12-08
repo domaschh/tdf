@@ -431,6 +431,7 @@ async fn inner_main() -> Result<(), WrappedErr> {
 
 	let file_path = path.clone();
 	let initial_invert = flags.invert;
+	let initial_max_wide = flags.max_wide;
 	std::thread::spawn(move || {
 		renderer::start_rendering(
 			&file_path,
@@ -441,7 +442,8 @@ async fn inner_main() -> Result<(), WrappedErr> {
 			prerender,
 			colors,
 			initial_page,
-			initial_invert
+			initial_invert,
+			initial_max_wide
 		)
 	});
 
@@ -832,6 +834,10 @@ async fn enter_redraw_loop(
 						InputAction::Invert => to_renderer.send(RenderNotif::Invert)?,
 						InputAction::Rotate => to_renderer.send(RenderNotif::Rotate)?,
 						InputAction::Fullscreen => fullscreen = !fullscreen,
+						InputAction::SetMaxWide(max_wide) => {
+							to_renderer.send(RenderNotif::SwitchFitOrFill(tdf::FitOrFill::Fit))?;
+							to_renderer.send(RenderNotif::SetMaxWide(max_wide))?;
+						}
 						InputAction::SwitchRenderZoom(f_or_f) => {
 							to_renderer.send(RenderNotif::SwitchFitOrFill(f_or_f)).unwrap();
 						}

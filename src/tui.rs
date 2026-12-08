@@ -798,7 +798,12 @@ impl Tui {
 		// within the range where it might've been rendered with the last shown pages, then reset
 		// the last rect marker so that all images are forced to redraw on next render and this one
 		// is drawn with them
-		if page_num >= self.page && page_num <= self.page + self.last_render.pages_shown {
+		let span = self
+			.page_constraints
+			.max_wide
+			.map_or(self.last_render.pages_shown, NonZeroUsize::get)
+			.max(self.last_render.pages_shown);
+		if page_num >= self.page && page_num <= self.page + span {
 			self.last_render.rect = Rect::default();
 		} else {
 			let img_w = img.w_h().0;
@@ -1297,21 +1302,23 @@ impl Tui {
 	}
 
 	fn set_max_wide(&mut self, max_wide: Option<NonZeroUsize>) -> InputAction {
+		self.zoom = None;
 		self.page_constraints.max_wide = max_wide;
 		self.last_render.rect = Rect::default();
 		let msg = match max_wide.map(NonZeroUsize::get) {
 			None => "Layout: auto pages side-by-side".into(),
 			Some(1) => "Layout: 1 page".into(),
-			Some(n) => format!("Layout: up to {n} pages side-by-side")
+			Some(n) => format!("Layout: {n} pages side-by-side")
 		};
 		self.set_msg(MessageSetting::Some(BottomMessage::Status(msg)));
-		InputAction::Redraw
+		InputAction::SetMaxWide(max_wide)
 	}
 
 	fn cycle_max_wide(&mut self) -> InputAction {
 		let next = match self.page_constraints.max_wide.map(NonZeroUsize::get) {
 			Some(1) => NonZeroUsize::new(2),
-			Some(2) => None,
+			Some(2) => NonZeroUsize::new(3),
+			Some(3) => None,
 			None | Some(_) => NonZeroUsize::new(1)
 		};
 		self.set_max_wide(next)
@@ -2149,6 +2156,7 @@ pub enum InputAction {
 	Invert,
 	Rotate,
 	Fullscreen,
+	SetMaxWide(Option<NonZeroUsize>),
 	SwitchRenderZoom(crate::FitOrFill)
 }
 
@@ -2385,8 +2393,14 @@ mod tests {
 		);
 		tui.handle_event(&key('m'));
 		assert_eq!(
+			tui.page_constraints.max_wide.map(NonZeroUsize::get),
+			Some(3),
+			"third m switches to 3 pages"
+		);
+		tui.handle_event(&key('m'));
+		assert_eq!(
 			tui.page_constraints.max_wide, None,
-			"third m returns to auto"
+			"fourth m returns to auto"
 		);
 
 		tui.handle_event(&key('3'));
