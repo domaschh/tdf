@@ -1,7 +1,21 @@
-use std::num::NonZeroUsize;
+use std::{
+	num::NonZeroUsize,
+	sync::atomic::{AtomicBool, Ordering}
+};
 
 #[global_allocator]
 static ALLOC: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
+static KEYBOARD_ENHANCEMENT_ENABLED: AtomicBool = AtomicBool::new(false);
+
+pub fn set_keyboard_enhancement_enabled(enabled: bool) {
+	KEYBOARD_ENHANCEMENT_ENABLED.store(enabled, Ordering::Relaxed);
+}
+
+#[must_use]
+pub fn keyboard_enhancement_enabled() -> bool {
+	KEYBOARD_ENHANCEMENT_ENABLED.load(Ordering::Relaxed)
+}
 
 #[derive(PartialEq)]
 pub enum PrerenderLimit {
@@ -10,9 +24,16 @@ pub enum PrerenderLimit {
 }
 
 pub mod converter;
+pub mod fuzzy;
+pub mod ipc;
+pub mod json;
 pub mod kitty;
+pub mod mcp;
+pub mod pdf_query;
+pub mod recent_picker;
 pub mod renderer;
 pub mod skip;
+pub mod state;
 pub mod tui;
 
 #[derive(Copy, Clone, PartialEq, Debug)]

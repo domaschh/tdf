@@ -2,12 +2,14 @@ use std::{collections::VecDeque, num::NonZeroUsize, path::Path, thread::sleep, t
 
 use flume::{Receiver, SendError, Sender, TryRecvError};
 use mupdf::{
-	Colorspace, Document, Matrix, Page, Pixmap, Quad, TextPageFlags, text_page::SearchHitResponse
+	Colorspace, Document, Matrix, Outline, Page, Pixmap, Point, Quad, TextPageFlags,
+	text_page::SearchHitResponse
 };
 use ratatui::layout::Rect;
 
 use crate::{
-	FitOrFill, PrerenderLimit, ScaledResult, scale_img_for_area, skip::InterleavedAroundWithMax
+	FitOrFill, PrerenderLimit, ScaledResult, fuzzy, scale_img_for_area,
+	skip::InterleavedAroundWithMax
 };
 
 const KITTY_MAX_W_OR_H: f32 = 10_000.0;
@@ -19,6 +21,7 @@ pub enum RenderNotif {
 	PageNeedsReRender(usize),
 	Search(String),
 	SwitchFitOrFill(FitOrFill),
+	IndexText,
 	Reload,
 	Invert,
 	Rotate
@@ -31,8 +34,23 @@ pub enum RenderError {
 	Converting(String)
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TocEntry {
+	pub title: String,
+	pub page: usize,
+	pub depth: usize
+}
+
+#[derive(Debug, Clone)]
+pub struct PageText {
+	pub page_num: usize,
+	pub lines: Vec<String>
+}
+
 pub enum RenderInfo {
 	NumPages(usize),
+	Toc(Vec<TocEntry>),
+	PageLinesBatch(Vec<PageText>),
 	Page(PageInfo),
 	SearchResults { page_num: usize, num_results: usize },
 	Reloaded
@@ -50,7 +68,9 @@ pub enum RotateDirection {
 pub struct PageInfo {
 	pub img_data: ImageData,
 	pub page_num: usize,
-	pub result_rects: Vec<HighlightRect>
+	pub result_rects: Vec<HighlightRect>,
+	pub transparent_dark: bool,
+	pub fg_rgb: [u8; 3]
 }
 
 #[derive(Clone)]
@@ -68,6 +88,28 @@ struct PrevRender {
 
 pub const MUPDF_BLACK: i32 = 0;
 pub const MUPDF_WHITE: i32 = i32::from_be_bytes([0, 0xff, 0xff, 0xff]);
+
+#[derive(Debug, Clone, Copy)]
+pub struct ColorScheme {
+	pub black: i32,
+	pub white: i32,
+	pub invert_black: i32,
+	pub invert_white: i32,
+	pub transparent_on_invert: bool
+}
+
+impl ColorScheme {
+	#[must_use]
+	pub const fn standard(black: i32, white: i32) -> Self {
+		Self {
+			black,
+			white,
+			invert_black: white,
+			invert_white: black,
+			transparent_on_invert: false
+		}
+	}
+}
 
 #[inline]
 pub fn fill_default<T: Default>(vec: &mut Vec<T>, size: usize) {
@@ -95,8 +137,9 @@ pub fn start_rendering(
 	col_h: u16,
 	col_w: u16,
 	prerender: PrerenderLimit,
-	black: i32,
-	white: i32
+	colors: ColorScheme,
+	initial_page: usize,
+	initial_invert: bool
 ) -> Result<(), SendError<Result<RenderInfo, RenderError>>> {
 	// We want this outside of 'reload so that if the doc reloads, the search term that somebody
 	// set will still get highlighted in the reloaded doc
@@ -106,10 +149,12 @@ pub fn start_rendering(
 	// now, so we just use the values passed in.
 
 	let mut stored_doc = None;
-	let mut invert = false;
+	let mut invert = initial_invert;
 	let mut rotate = RotateDirection::Deg0;
 	let mut preserved_area = None;
 	let mut fit_or_fill = FitOrFill::Fit;
+	let mut start_point = initial_page;
+	let mut index_text_requested = false;
 
 	let mut need_rerender = VecDeque::new();
 
@@ -169,6 +214,12 @@ pub fn start_rendering(
 
 		sender.send(Ok(RenderInfo::NumPages(n_pages.get())))?;
 
+		let toc = doc
+			.outlines()
+			.map(|outlines| flatten_outlines(&outlines, n_pages.get()))
+			.unwrap_or_default();
+		sender.send(Ok(RenderInfo::Toc(toc)))?;
+
 		// We're using this vec to indicate which page numbers have already been rendered, to
 		// support people jumping to specific pages and having quick rendering results. We
 		// `split_at_mut` at 0 initially (which bascially makes `right == rendered && left == []`),
@@ -176,7 +227,9 @@ pub fn start_rendering(
 		// then we can split at that page and render at both sides of it
 		let mut rendered = Vec::new();
 		fill_default::<PrevRender>(&mut rendered, n_pages.get());
-		let mut start_point = 0;
+		let mut text_indexed = vec![false; n_pages.get()];
+		let mut next_index_page = 0usize;
+		start_point = start_point.min(n_pages.get() - 1);
 
 		// This is kinda a weird way of doing this, but if we get a notification that the area
 		// changed, we want to start re-rending all of the pages, but we don't want to reload the
@@ -187,8 +240,15 @@ pub fn start_rendering(
 			// set it to know what to render to
 			let area = preserved_area.unwrap_or_else(|| {
 				let new_area = loop {
-					if let RenderNotif::Area(r) = receiver.recv().unwrap() {
-						break r;
+					match receiver.recv().unwrap() {
+						RenderNotif::Area(r) => break r,
+						RenderNotif::JumpToPage(page) => {
+							start_point = page.min(n_pages.get() - 1);
+						}
+						RenderNotif::IndexText => {
+							index_text_requested = true;
+						}
+						_ => ()
 					}
 				};
 				preserved_area = Some(new_area);
@@ -223,7 +283,11 @@ pub fn start_rendering(
 								continue 'render_pages;
 							},
 						RenderNotif::JumpToPage(page) => {
-							start_point = page;
+							start_point = page.min(n_pages.get() - 1);
+							continue 'render_pages;
+						}
+						RenderNotif::IndexText => {
+							index_text_requested = true;
 							continue 'render_pages;
 						}
 						RenderNotif::PageNeedsReRender(page) => {
@@ -272,6 +336,45 @@ pub fn start_rendering(
 			}
 
 			let any_not_searched = rendered.iter().any(|r| r.num_search_found.is_none());
+			let any_not_indexed = index_text_requested && next_index_page < n_pages.get();
+
+			// If the user opened the fuzzy search popup and we haven't finished indexing the
+			// document's text yet, index fast batches of pages right away (checking for new
+			// notifications between batches so jumping or resizing stays instant).
+			if any_not_indexed {
+				const INDEX_BATCH: usize = 20;
+				while next_index_page < n_pages.get() {
+					let end = (next_index_page + INDEX_BATCH).min(n_pages.get());
+					let mut batch = Vec::with_capacity(end - next_index_page);
+					for (page_num, indexed) in text_indexed
+						.iter_mut()
+						.enumerate()
+						.take(end)
+						.skip(next_index_page)
+					{
+						if *indexed {
+							continue;
+						}
+						let lines = doc
+							.load_page(page_num as i32)
+							.and_then(|page| extract_page_lines(&page))
+							.unwrap_or_default();
+						*indexed = true;
+						batch.push(PageText { page_num, lines });
+					}
+					next_index_page = end;
+
+					if !batch.is_empty() {
+						sender.send(Ok(RenderInfo::PageLinesBatch(batch)))?;
+					}
+
+					match receiver.try_recv() {
+						Err(TryRecvError::Empty) => (),
+						Err(TryRecvError::Disconnected) => return Ok(()),
+						Ok(msg) => handle_notif!(msg)
+					}
+				}
+			}
 
 			// This is our iterator over all the pages we want to look at and render. It uses this
 			// weird 'interleave' thing to render pages on *both sides* of the currently-displayed
@@ -327,8 +430,7 @@ pub fn start_rendering(
 					search_term.as_deref(),
 					rendered,
 					invert,
-					black,
-					white,
+					colors,
 					fit_or_fill,
 					rotate,
 					(area_w, area_h)
@@ -350,6 +452,10 @@ pub fn start_rendering(
 						rendered.num_search_found = Some(ctx.result_rects.len());
 						rendered.successful = true;
 
+						let transparent_dark = invert && colors.transparent_on_invert;
+						let fg_bytes = colors.invert_black.to_be_bytes();
+						let fg_rgb = [fg_bytes[1], fg_bytes[2], fg_bytes[3]];
+
 						sender.send(Ok(RenderInfo::Page(PageInfo {
 							img_data: ImageData {
 								pixels,
@@ -357,7 +463,9 @@ pub fn start_rendering(
 								cell_h: (ctx.surface_h / f32::from(col_h)) as u16
 							},
 							page_num,
-							result_rects: ctx.result_rects
+							result_rects: ctx.result_rects,
+							transparent_dark,
+							fg_rgb
 						})))?;
 					}
 					// And if we got an error, then obviously we need to propagate that
@@ -482,8 +590,7 @@ fn render_single_page_to_ctx(
 	search_term: Option<&str>,
 	prev_render: &PrevRender,
 	invert: bool,
-	black: i32,
-	white: i32,
+	colors: ColorScheme,
 	fit_or_fill: FitOrFill,
 	rotate: RotateDirection,
 	(area_w, area_h): (f32, f32)
@@ -528,9 +635,13 @@ fn render_single_page_to_ctx(
 
 	let mut pixmap = page.to_pixmap(&matrix, &colorspace, false, false)?;
 	if invert {
-		pixmap.tint(white, black)?;
-	} else if black != MUPDF_BLACK || white != MUPDF_WHITE {
-		pixmap.tint(black, white)?;
+		// In transparent dark mode, converter transforms the raw light-paper RGB into
+		// hue-preserving RGBA32 with alpha=0 for paper background.
+		if !colors.transparent_on_invert {
+			pixmap.tint(colors.invert_black, colors.invert_white)?;
+		}
+	} else if colors.black != MUPDF_BLACK || colors.white != MUPDF_WHITE {
+		pixmap.tint(colors.black, colors.white)?;
 	}
 
 	let (x_res, y_res) = pixmap.resolution();
@@ -577,31 +688,177 @@ fn search_page(
 	search_term: Option<&str>,
 	trusted_search_results: usize
 ) -> Result<Vec<Quad>, mupdf::error::Error> {
-	search_term
-		.map(|term| {
-			page.to_text_page(TextPageFlags::empty()).and_then(|page| {
-				let mut v = Vec::with_capacity(trusted_search_results);
-				page.search_cb(term, &mut v, |v, results| {
-					v.extend(results.iter().cloned());
-					SearchHitResponse::ContinueSearch
-				})
-				.map(|_| v)
-			})
-		})
-		.transpose()
-		.map(Option::unwrap_or_default)
+	let Some(term) = search_term.map(str::trim).filter(|t| !t.is_empty()) else {
+		return Ok(Vec::new());
+	};
+
+	let text_page = page.to_text_page(TextPageFlags::empty())?;
+	let mut quads = Vec::with_capacity(trusted_search_results);
+
+	for block in text_page.blocks() {
+		for line in block.lines() {
+			let mut line_str = String::new();
+			let mut char_quads = Vec::new();
+			for ch in line.chars() {
+				if let Some(c) = ch.char() {
+					line_str.push(c);
+					char_quads.push(ch.quad());
+				}
+			}
+
+			for (start, end) in fuzzy::fuzzy_match_spans(term, &line_str) {
+				if let Some(merged) = merge_char_quads(&char_quads[start..end]) {
+					quads.push(merged);
+				}
+			}
+		}
+	}
+
+	// Also include MuPDF exact matches for multi-word queries that may wrap across line breaks.
+	if term.contains(char::is_whitespace) {
+		let _ = text_page.search_cb(term, &mut quads, |v, results| {
+			for q in results {
+				if !v.iter().any(|existing| quads_overlap(existing, q)) {
+					v.push(q.clone());
+				}
+			}
+			SearchHitResponse::ContinueSearch
+		});
+	}
+
+	Ok(quads)
 }
 
 #[inline]
 fn count_search_results(page: &Page, search_term: &str) -> Result<usize, mupdf::error::Error> {
-	page.to_text_page(TextPageFlags::empty()).and_then(|page| {
-		let mut count = 0;
-		page.search_cb(search_term, &mut count, |count, results| {
-			*count += results.len();
+	let term = search_term.trim();
+	if term.is_empty() {
+		return Ok(0);
+	}
+
+	let text_page = page.to_text_page(TextPageFlags::empty())?;
+	let mut count = 0usize;
+
+	for block in text_page.blocks() {
+		for line in block.lines() {
+			let mut line_str = String::new();
+			for ch in line.chars() {
+				if let Some(c) = ch.char() {
+					line_str.push(c);
+				}
+			}
+			count += fuzzy::fuzzy_match_spans(term, &line_str).len();
+		}
+	}
+
+	if count == 0 && term.contains(char::is_whitespace) {
+		text_page.search_cb(term, &mut count, |c, results| {
+			*c += results.len();
 			SearchHitResponse::ContinueSearch
 		})?;
-		Ok(count)
+	}
+
+	Ok(count)
+}
+
+fn merge_char_quads(quads: &[Quad]) -> Option<Quad> {
+	let first = quads.first()?;
+	let mut min_x = first.ul.x.min(first.ll.x);
+	let mut min_y = first.ul.y.min(first.ur.y);
+	let mut max_x = first.ur.x.max(first.lr.x);
+	let mut max_y = first.ll.y.max(first.lr.y);
+
+	for q in &quads[1..] {
+		min_x = min_x.min(q.ul.x).min(q.ll.x);
+		min_y = min_y.min(q.ul.y).min(q.ur.y);
+		max_x = max_x.max(q.ur.x).max(q.lr.x);
+		max_y = max_y.max(q.ll.y).max(q.lr.y);
+	}
+
+	Some(Quad {
+		ul: Point { x: min_x, y: min_y },
+		ur: Point { x: max_x, y: min_y },
+		ll: Point { x: min_x, y: max_y },
+		lr: Point { x: max_x, y: max_y }
 	})
+}
+
+fn quads_overlap(a: &Quad, b: &Quad) -> bool {
+	a.ul.x < b.lr.x && a.lr.x > b.ul.x && a.ul.y < b.lr.y && a.lr.y > b.ul.y
+}
+
+pub fn extract_page_lines(page: &Page) -> Result<Vec<String>, mupdf::error::Error> {
+	let text_page = page.to_text_page(TextPageFlags::empty())?;
+	let mut lines = Vec::new();
+
+	for block in text_page.blocks() {
+		for line in block.lines() {
+			let mut text = String::new();
+			for ch in line.chars() {
+				if let Some(c) = ch.char() {
+					text.push(c);
+				}
+			}
+			let cleaned = clean_inline_text(&text);
+			if !cleaned.is_empty() {
+				lines.push(cleaned);
+			}
+		}
+	}
+
+	Ok(lines)
+}
+
+fn clean_inline_text(raw: &str) -> String {
+	let mut out = String::with_capacity(raw.len());
+	let mut prev_space = true;
+	for ch in raw.chars() {
+		if ch.is_whitespace() || ch.is_control() {
+			if !prev_space {
+				out.push(' ');
+				prev_space = true;
+			}
+		} else {
+			out.push(ch);
+			prev_space = false;
+		}
+	}
+	if out.ends_with(' ') {
+		out.pop();
+	}
+	out
+}
+
+#[must_use]
+pub fn flatten_outlines(outlines: &[Outline], n_pages: usize) -> Vec<TocEntry> {
+	fn first_descendant_page(outline: &Outline) -> Option<usize> {
+		if let Some(dest) = outline.dest {
+			return Some(dest.loc.page_number as usize);
+		}
+		outline.down.iter().find_map(first_descendant_page)
+	}
+
+	fn walk(outlines: &[Outline], depth: usize, max_page: usize, out: &mut Vec<TocEntry>) {
+		for item in outlines {
+			let title = clean_inline_text(&item.title);
+			if !title.is_empty()
+				&& let Some(page) = first_descendant_page(item)
+			{
+				out.push(TocEntry {
+					title,
+					page: page.min(max_page),
+					depth
+				});
+			}
+			if !item.down.is_empty() {
+				walk(&item.down, depth + 1, max_page, out);
+			}
+		}
+	}
+
+	let mut entries = Vec::new();
+	walk(outlines, 0, n_pages.saturating_sub(1), &mut entries);
+	entries
 }
 
 struct PopOnNext<'a> {
@@ -623,5 +880,57 @@ impl Iterator for PopOnNext<'_> {
 impl ExactSizeIterator for PopOnNext<'_> {
 	fn len(&self) -> usize {
 		self.inner.len()
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	#[test]
+	fn real_pdf_toc_and_fuzzy_search_work() {
+		let pdf_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("benches/geotopo.pdf");
+		let doc = Document::open(pdf_path.to_str().expect("utf8 path"))
+			.expect("should open sample geotopo.pdf");
+		let n_pages = doc.page_count().expect("should read page count") as usize;
+		assert!(n_pages > 10, "geotopo.pdf should have multiple pages");
+
+		let outlines = doc.outlines().expect("should read outlines");
+		let toc = flatten_outlines(&outlines, n_pages);
+		for entry in &toc {
+			assert!(
+				entry.page < n_pages,
+				"TOC entry page should be within document bounds"
+			);
+		}
+
+		// Extract lines from page 0 and verify fuzzy search finds a real word even with a typo.
+		let page0 = doc.load_page(0).expect("should load page 0");
+		let lines = extract_page_lines(&page0).expect("should extract lines from page 0");
+		assert!(!lines.is_empty(), "page 0 should contain extracted text lines");
+
+		let sample_word = lines
+			.iter()
+			.flat_map(|line| line.split_whitespace())
+			.map(|w| w.trim_matches(|c: char| !c.is_alphabetic()))
+			.find(|w| w.len() >= 6)
+			.expect("page 0 should have at least one word >= 6 chars");
+
+		// Introduce a 1-character deletion typo in the middle of the word.
+		let chars: Vec<char> = sample_word.chars().collect();
+		let typo_query: String = chars
+			.iter()
+			.enumerate()
+			.filter(|(idx, _)| *idx != 2)
+			.map(|(_, ch)| *ch)
+			.collect();
+
+		let quads = search_page(&page0, Some(&typo_query), 0).expect("fuzzy search should succeed");
+		assert!(
+			!quads.is_empty(),
+			"fuzzy search for typo '{typo_query}' should find '{sample_word}' on page 0"
+		);
+		let count = count_search_results(&page0, &typo_query).expect("fuzzy count should succeed");
+		assert!(count >= 1, "fuzzy count should match found quads");
 	}
 }

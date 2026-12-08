@@ -4,20 +4,28 @@ use core::{
 };
 use std::{
 	borrow::Cow,
+	env,
 	ffi::OsString,
+	fs,
 	io::{BufReader, IsTerminal as _, Read as _, Stdout, Write as _, stdout},
 	mem,
-	path::PathBuf,
-	sync::{Arc, Mutex},
+	path::{Path, PathBuf},
+	sync::{
+		Arc, Mutex, RwLock,
+		atomic::{AtomicBool, Ordering}
+	},
 	time::Duration
 };
 
 use crossterm::{
-	event::EventStream,
+	event::{
+		EventStream, KeyboardEnhancementFlags, PopKeyboardEnhancementFlags,
+		PushKeyboardEnhancementFlags
+	},
 	execute,
 	terminal::{
 		EndSynchronizedUpdate, EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode,
-		enable_raw_mode, window_size
+		enable_raw_mode, supports_keyboard_enhancement, window_size
 	}
 };
 use debounce::EventDebouncer;
@@ -38,12 +46,22 @@ use ratatui_image::{
 use tdf::{
 	PrerenderLimit,
 	converter::{ConvertedPage, ConverterMsg, run_conversion_loop},
+	ipc::{self, LiveViewerState, RemoteCommand},
+	json::JsonValue,
+	keyboard_enhancement_enabled,
 	kitty::{
 		DisplayErr, DisplayErrSource, KittyDisplay, display_kitty_images, do_shms_work, run_action
 	},
-	renderer::{self, MUPDF_BLACK, MUPDF_WHITE, RenderError, RenderInfo, RenderNotif},
+	mcp, pdf_query, recent_picker,
+	renderer::{
+		self, ColorScheme, MUPDF_BLACK, MUPDF_WHITE, RenderError, RenderInfo, RenderNotif
+	},
+	set_keyboard_enhancement_enabled,
+	state::StateStore,
 	tui::{BottomMessage, InputAction, MessageSetting, Tui}
 };
+
+static TERM_INITIALIZED: AtomicBool = AtomicBool::new(false);
 
 // Dummy struct for easy errors in main
 struct WrappedErr(Cow<'static, str>);
@@ -63,6 +81,13 @@ impl std::fmt::Debug for WrappedErr {
 impl std::error::Error for WrappedErr {}
 
 fn reset_term() {
+	if !TERM_INITIALIZED.swap(false, Ordering::SeqCst) {
+		return;
+	}
+	if keyboard_enhancement_enabled() {
+		_ = execute!(std::io::stdout(), PopKeyboardEnhancementFlags);
+		set_keyboard_enhancement_enabled(false);
+	}
 	_ = disable_raw_mode();
 	_ = execute!(
 		std::io::stdout(),
@@ -118,9 +143,22 @@ async fn inner_main() -> Result<(), WrappedErr> {
 		optional -b,--black-color black: String
 		/// Use terminal foreground/background colors for the PDF
 		optional -t,--terminal-colors
+		/// Start in transparent dark mode (transparent background with light text; toggle with 'i')
+		optional -i,--invert
+		/// Open the most recently viewed PDF where you left off
+		optional -l,--last
+		/// Start at page 1 instead of resuming where you left off
+		optional --no-resume
+		/// Run as an MCP (Model Context Protocol) stdio server for AI agents
+		optional --mcp
+		/// Query or control a running tdf instance:
+		/// status, list, text, toc, search, image, goto, highlight
+		optional --ctl ctl: String
+		/// Target a specific running tdf instance by PID (used with --ctl)
+		optional --pid pid: u32
 		/// Print the version and exit
 		optional --version
-		/// PDF file to read
+		/// PDF file to read (or argument for --ctl)
 		optional file: PathBuf
 	};
 
@@ -129,15 +167,68 @@ async fn inner_main() -> Result<(), WrappedErr> {
 		return Ok(());
 	}
 
-	let Some(file) = flags.file else {
+	if flags.mcp {
+		return mcp::run_stdio_server()
+			.map_err(|e| WrappedErr(format!("MCP stdio server error: {e}").into()));
+	}
+
+	if let Some(ctl_action) = flags.ctl.as_deref() {
+		return run_ctl_command(ctl_action, flags.pid, flags.file.as_deref());
+	}
+
+	if flags.last && flags.file.is_some() {
 		return Err(WrappedErr(
-			"Please specify the file to open, e.g. `tdf ./my_example_pdf.pdf`".into()
+			"--last cannot be combined with a file argument".into()
 		));
+	}
+
+	let state_store = StateStore::default_location();
+
+	let file = if flags.last {
+		state_store
+			.as_ref()
+			.and_then(StateStore::last_opened)
+			.map(|(saved_path, _)| saved_path)
+			.ok_or_else(|| {
+				WrappedErr("No previously opened PDF found to resume with --last".into())
+			})?
+	} else if let Some(file) = flags.file {
+		file
+	} else {
+		let recent = state_store
+			.as_ref()
+			.map(StateStore::recent_entries)
+			.unwrap_or_default();
+		if recent.is_empty() {
+			return Err(WrappedErr(
+				"No recent PDFs found. Open a file with `tdf ./my_example_pdf.pdf` first.".into()
+			));
+		}
+		if !std::io::stdin().is_terminal() || !std::io::stdout().is_terminal() {
+			return Err(WrappedErr(
+				"Please specify the file to open, e.g. `tdf ./my_example_pdf.pdf`, or pass `--last` to reopen the last viewed file".into()
+			));
+		}
+		match recent_picker::pick_recent_file(&recent)
+			.map_err(|e| WrappedErr(format!("Couldn't open recent PDFs picker: {e}").into()))?
+		{
+			Some(chosen) => chosen,
+			None => return Ok(())
+		}
 	};
 
 	let path = file
 		.canonicalize()
 		.map_err(|e| WrappedErr(format!("Cannot canonicalize provided file: {e}").into()))?;
+
+	let initial_page = if flags.no_resume {
+		0
+	} else {
+		state_store
+			.as_ref()
+			.and_then(|store| store.load_page(&path))
+			.unwrap_or(0)
+	};
 
 	if flags.terminal_colors && (flags.black_color.is_some() || flags.white_color.is_some()) {
 		return Err(WrappedErr(
@@ -145,8 +236,12 @@ async fn inner_main() -> Result<(), WrappedErr> {
 		));
 	}
 
-	let (black, white) = if flags.terminal_colors {
-		query_terminal_colors()
+	let colors = if flags.terminal_colors {
+		let (term_fg, term_bg) = query_terminal_colors(true);
+		ColorScheme::standard(
+			term_fg.unwrap_or(MUPDF_BLACK),
+			term_bg.unwrap_or(MUPDF_WHITE)
+		)
 	} else {
 		let black = flags
 			.black_color
@@ -180,7 +275,26 @@ async fn inner_main() -> Result<(), WrappedErr> {
 			.transpose()?
 			.unwrap_or(MUPDF_WHITE);
 
-		(black, white)
+		// When toggling dark/invert mode (`i`), default to true transparent background (RGBA32)
+		// with crisp light text (using `--white-color` if provided, otherwise clean off-white).
+		// If `--black-color` was explicitly specified, honor opaque tinting with that color.
+		let transparent_on_invert = flags.black_color.is_none();
+		let invert_fg = if flags.white_color.is_some() {
+			white
+		} else {
+			let (term_fg, _) = query_terminal_colors(true);
+			term_fg
+				.filter(|&c| is_bright_color(c))
+				.unwrap_or(i32::from_be_bytes([0, 0xee, 0xf0, 0xf5]))
+		};
+
+		ColorScheme {
+			black,
+			white,
+			invert_black: invert_fg,
+			invert_white: black,
+			transparent_on_invert
+		}
 	};
 
 	// need to keep it around throughout the lifetime of the program, but don't rly need to use it.
@@ -260,6 +374,7 @@ async fn inner_main() -> Result<(), WrappedErr> {
 			.into()
 		)
 	})?;
+	TERM_INITIALIZED.store(true, Ordering::SeqCst);
 
 	// We need to create `picker` on this thread because if we create it on the `renderer` thread,
 	// it messes up something with user input. Input never makes it to the crossterm thing
@@ -291,6 +406,7 @@ async fn inner_main() -> Result<(), WrappedErr> {
 		.map_or(PrerenderLimit::All, PrerenderLimit::Limited);
 
 	let file_path = path.clone();
+	let initial_invert = flags.invert;
 	std::thread::spawn(move || {
 		renderer::start_rendering(
 			&file_path,
@@ -299,12 +415,14 @@ async fn inner_main() -> Result<(), WrappedErr> {
 			cell_height_px,
 			cell_width_px,
 			prerender,
-			black,
-			white
+			colors,
+			initial_page,
+			initial_invert
 		)
 	});
 
 	let font_size = picker.font_size();
+	let kb_enhanced = supports_keyboard_enhancement().unwrap_or(false);
 
 	let mut ev_stream = crossterm::event::EventStream::new();
 
@@ -316,14 +434,33 @@ async fn inner_main() -> Result<(), WrappedErr> {
 	let shms_work = is_kitty && do_shms_work(&mut ev_stream).await;
 
 	tokio::spawn(run_conversion_loop(
-		to_main, from_main, picker, 20, shms_work
+		to_main,
+		from_main,
+		picker,
+		20,
+		shms_work,
+		initial_page
 	));
 
 	let file_name = path.file_name().map_or_else(
 		|| "Unknown file".into(),
 		|n| n.to_string_lossy().to_string()
 	);
-	let tui = Tui::new(file_name, flags.max_wide, flags.r_to_l, is_kitty);
+	let live_state = Arc::new(RwLock::new(LiveViewerState::new(
+		path.clone(),
+		file_name.clone(),
+		initial_page
+	)));
+	let (remote_tx, remote_rx) = flume::unbounded();
+	let ipc_handle = ipc::start_default_server(live_state.clone(), remote_tx);
+
+	let tui = Tui::new(
+		file_name,
+		flags.max_wide,
+		flags.r_to_l,
+		is_kitty,
+		initial_page
+	);
 
 	let backend = CrosstermBackend::new(std::io::stdout());
 	let mut term = Terminal::new(backend).map_err(|e| {
@@ -336,6 +473,16 @@ async fn inner_main() -> Result<(), WrappedErr> {
 			format!("Can't enable raw mode, which is necessary to receive input: {e}").into()
 		)
 	})?;
+
+	if kb_enhanced
+		&& execute!(
+			std::io::stdout(),
+			PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES)
+		)
+		.is_ok()
+	{
+		set_keyboard_enhancement_enabled(true);
+	}
 
 	if is_kitty {
 		run_action(
@@ -363,6 +510,7 @@ async fn inner_main() -> Result<(), WrappedErr> {
 
 	let tui_rx = tui_rx.into_stream();
 	let from_converter = from_converter.into_stream();
+	let remote_rx = remote_rx.into_stream();
 
 	enter_redraw_loop(
 		ev_stream,
@@ -370,11 +518,15 @@ async fn inner_main() -> Result<(), WrappedErr> {
 		tui_rx,
 		to_converter,
 		from_converter,
+		remote_rx,
 		fullscreen,
 		tui,
 		&mut term,
 		main_area,
-		font_size
+		font_size,
+		state_store.as_ref(),
+		&path,
+		&live_state
 	)
 	.await
 	.map_err(|e| {
@@ -386,8 +538,130 @@ async fn inner_main() -> Result<(), WrappedErr> {
 		)
 	})?;
 
+	drop(ipc_handle);
 	drop(maybe_logger);
 	Ok(())
+}
+
+fn run_ctl_command(action: &str, pid: Option<u32>, arg: Option<&Path>) -> Result<(), WrappedErr> {
+	let arg_str = arg.and_then(Path::to_str);
+
+	match action {
+		"list" => {
+			let instances = ipc::list_instances();
+			let arr = JsonValue::Array(
+				instances
+					.iter()
+					.map(ipc::InstanceStatus::to_json)
+					.collect()
+			);
+			println!("{}", arr.to_json_string());
+			Ok(())
+		}
+		"status" => {
+			let inst = ipc::resolve_instance(pid).map_err(|e| WrappedErr(e.into()))?;
+			println!("{}", inst.to_json().to_json_string());
+			Ok(())
+		}
+		"text" => {
+			let inst = ipc::resolve_instance(pid).map_err(|e| WrappedErr(e.into()))?;
+			let pages = match arg_str {
+				Some(spec) => pdf_query::parse_page_spec(spec).map_err(|e| WrappedErr(e.into()))?,
+				None => inst.visible_pages
+			};
+			let extracted = pdf_query::extract_pages_text(&inst.file_path, &pages)
+				.map_err(|e| WrappedErr(e.into()))?;
+			for (page_num, text) in extracted {
+				println!("--- Page {page_num} ---\n{}", text.trim());
+			}
+			Ok(())
+		}
+		"toc" => {
+			let inst = ipc::resolve_instance(pid).map_err(|e| WrappedErr(e.into()))?;
+			let (_, toc) = pdf_query::extract_toc_from_file(&inst.file_path)
+				.map_err(|e| WrappedErr(e.into()))?;
+			if toc.is_empty() {
+				println!("No embedded Table of Contents in {}", inst.file_name);
+			} else {
+				for entry in toc {
+					let indent = "  ".repeat(entry.depth);
+					println!("{indent}{} (p. {})", entry.title, entry.page + 1);
+				}
+			}
+			Ok(())
+		}
+		"search" => {
+			let inst = ipc::resolve_instance(pid).map_err(|e| WrappedErr(e.into()))?;
+			let query = arg_str.ok_or_else(|| {
+				WrappedErr("Usage: tdf --ctl search <query>".into())
+			})?;
+			let hits = pdf_query::fuzzy_search_pdf(&inst.file_path, query, 25)
+				.map_err(|e| WrappedErr(e.into()))?;
+			for hit in hits {
+				println!("p. {}: {}", hit.page, hit.line);
+			}
+			Ok(())
+		}
+		"image" => {
+			let inst = ipc::resolve_instance(pid).map_err(|e| WrappedErr(e.into()))?;
+			let page_num = inst.visible_pages.first().copied().unwrap_or(inst.current_page);
+			let png = pdf_query::render_page_to_png(&inst.file_path, page_num, 144.0)
+				.map_err(|e| WrappedErr(e.into()))?;
+			let out_path = arg.map_or_else(
+				|| env::temp_dir().join(format!("tdf_{}_p{page_num}.png", inst.pid)),
+				Path::to_path_buf
+			);
+			fs::write(&out_path, png)
+				.map_err(|e| WrappedErr(format!("Failed to write PNG: {e}").into()))?;
+			println!("{}", out_path.display());
+			Ok(())
+		}
+		"goto" => {
+			let inst = ipc::resolve_instance(pid).map_err(|e| WrappedErr(e.into()))?;
+			let page = arg_str
+				.and_then(|s| s.parse::<usize>().ok())
+				.ok_or_else(|| WrappedErr("Usage: tdf --ctl goto <1-based page>".into()))?;
+			let landed =
+				ipc::send_goto(&inst.socket_path, page).map_err(|e| WrappedErr(e.into()))?;
+			println!("Jumped {} to page {landed}", inst.file_name);
+			Ok(())
+		}
+		"highlight" => {
+			let inst = ipc::resolve_instance(pid).map_err(|e| WrappedErr(e.into()))?;
+			let query = arg_str.unwrap_or("");
+			ipc::send_search(&inst.socket_path, query).map_err(|e| WrappedErr(e.into()))?;
+			if query.is_empty() {
+				println!("Cleared search highlights in {}", inst.file_name);
+			} else {
+				println!("Highlighted '{query}' in {}", inst.file_name);
+			}
+			Ok(())
+		}
+		other => Err(WrappedErr(
+			format!(
+				"Unknown --ctl action '{other}'. Supported actions: status, list, text, toc, search, image, goto, highlight"
+			)
+			.into()
+		))
+	}
+}
+
+fn save_position(
+	state_store: Option<&StateStore>,
+	path: &Path,
+	page: usize,
+	last_saved_page: &mut Option<usize>
+) {
+	if *last_saved_page == Some(page) {
+		return;
+	}
+	if let Some(store) = state_store {
+		if let Err(e) = store.save_page(path, page) {
+			log::warn!("Couldn't save reading position for {}: {e}", path.display());
+		} else {
+			*last_saved_page = Some(page);
+		}
+	}
 }
 
 // oh shut up clippy who cares
@@ -398,13 +672,18 @@ async fn enter_redraw_loop(
 	mut tui_rx: RecvStream<'_, Result<RenderInfo, RenderError>>,
 	to_converter: Sender<ConverterMsg>,
 	mut from_converter: RecvStream<'_, Result<ConvertedPage, RenderError>>,
+	mut remote_rx: RecvStream<'_, RemoteCommand>,
 	mut fullscreen: bool,
 	mut tui: Tui,
 	term: &mut Terminal<CrosstermBackend<Stdout>>,
 	mut main_area: tdf::tui::RenderLayout,
-	font_size: FontSize
+	font_size: FontSize,
+	state_store: Option<&StateStore>,
+	doc_path: &Path,
+	live_state: &Arc<RwLock<LiveViewerState>>
 ) -> Result<(), Box<dyn Error>> {
 	let mut kitty_z_idx = i32::MIN;
+	let mut last_saved_page = None;
 
 	loop {
 		let mut needs_redraw = true;
@@ -419,12 +698,40 @@ async fn enter_redraw_loop(
 					None => needs_redraw = false,
 					Some(action) => match action {
 						InputAction::Redraw => (),
-						InputAction::QuitApp => return Ok(()),
+						InputAction::QuitApp => {
+							save_position(state_store, doc_path, tui.page, &mut last_saved_page);
+							return Ok(());
+						}
 						InputAction::JumpingToPage(page) => {
+							save_position(state_store, doc_path, page, &mut last_saved_page);
+							if let Ok(mut s) = live_state.write() {
+								s.current_page = page;
+								s.touch();
+							}
 							to_renderer.send(RenderNotif::JumpToPage(page))?;
 							to_converter.send(ConverterMsg::GoToPage(page))?;
-						},
-						InputAction::Search(term) => to_renderer.send(RenderNotif::Search(term))?,
+						}
+						InputAction::JumpAndSearch { page, term } => {
+							save_position(state_store, doc_path, page, &mut last_saved_page);
+							if let Ok(mut s) = live_state.write() {
+								s.current_page = page;
+								s.search_term = (!term.is_empty()).then(|| term.clone());
+								s.touch();
+							}
+							to_renderer.send(RenderNotif::JumpToPage(page))?;
+							to_converter.send(ConverterMsg::GoToPage(page))?;
+							to_renderer.send(RenderNotif::Search(term))?;
+						}
+						InputAction::Search(term) => {
+							if let Ok(mut s) = live_state.write() {
+								s.search_term = (!term.is_empty()).then(|| term.clone());
+								s.touch();
+							}
+							to_renderer.send(RenderNotif::Search(term))?;
+						}
+						InputAction::RequestTextIndex => {
+							to_renderer.send(RenderNotif::IndexText)?;
+						}
 						InputAction::Invert => to_renderer.send(RenderNotif::Invert)?,
 						InputAction::Rotate => to_renderer.send(RenderNotif::Rotate)?,
 						InputAction::Fullscreen => fullscreen = !fullscreen,
@@ -434,13 +741,52 @@ async fn enter_redraw_loop(
 					}
 				}
 			},
+			Some(remote_cmd) = remote_rx.next() => {
+				match remote_cmd {
+					RemoteCommand::JumpToPage(page) => {
+						let target = tui.jump_to_page_remote(page);
+						save_position(state_store, doc_path, target, &mut last_saved_page);
+						if let Ok(mut s) = live_state.write() {
+							s.current_page = target;
+							s.touch();
+						}
+						to_renderer.send(RenderNotif::JumpToPage(target))?;
+						to_converter.send(ConverterMsg::GoToPage(target))?;
+					}
+					RemoteCommand::Search(term) => {
+						tui.start_search_remote(term.clone());
+						if let Ok(mut s) = live_state.write() {
+							s.search_term = (!term.is_empty()).then(|| term.clone());
+							s.touch();
+						}
+						to_renderer.send(RenderNotif::Search(term))?;
+					}
+				}
+			}
 			Some(renderer_msg) = tui_rx.next() => {
 				match renderer_msg {
 					Ok(render_info) => match render_info {
 						RenderInfo::NumPages(num) => {
 							tui.set_n_pages(num);
+							save_position(state_store, doc_path, tui.page, &mut last_saved_page);
+							if let Ok(mut s) = live_state.write() {
+								s.total_pages = num;
+								s.current_page = tui.page;
+								s.touch();
+							}
 							to_converter.send(ConverterMsg::NumPages(num))?;
-						},
+						}
+						RenderInfo::Toc(toc) => {
+							if let Ok(mut s) = live_state.write() {
+								s.toc.clone_from(&toc);
+							}
+							tui.set_toc(toc);
+						}
+						RenderInfo::PageLinesBatch(batch) => {
+							if !tui.add_page_lines_batch(batch) {
+								needs_redraw = false;
+							}
+						}
 						RenderInfo::Page(info) => {
 							tui.got_num_results_on_page(info.page_num, info.result_rects.len());
 							to_converter.send(ConverterMsg::AddImg(info))?;
@@ -480,6 +826,11 @@ async fn enter_redraw_loop(
 
 			let maybe_err =
 				display_kitty_images(to_display, &mut ev_stream, &mut kitty_z_idx).await;
+
+			if let Ok(mut s) = live_state.write() {
+				s.current_page = tui.page;
+				s.pages_shown = tui.pages_shown();
+			}
 
 			if let Err(DisplayErr {
 				failed_pages,
@@ -579,13 +930,20 @@ fn parse_color_to_i32(cs: &str) -> Result<i32, csscolorparser::ParseColorError> 
 	Ok(i32::from_be_bytes([0, r, g, b]))
 }
 
-fn query_terminal_colors() -> (i32, i32) {
+fn is_bright_color(rgb: i32) -> bool {
+	let [_, r, g, b] = rgb.to_be_bytes();
+	// Fast integer luminance approximation (ITU-R BT.601)
+	let luma = (u32::from(r) * 299 + u32::from(g) * 587 + u32::from(b) * 114) / 1000;
+	luma >= 140
+}
+
+fn query_terminal_colors(query_fg: bool) -> (Option<i32>, Option<i32>) {
 	if !std::io::stdin().is_terminal() || !std::io::stdout().is_terminal() {
-		return (MUPDF_BLACK, MUPDF_WHITE);
+		return (None, None);
 	}
 
 	let Ok(()) = enable_raw_mode() else {
-		return (MUPDF_BLACK, MUPDF_WHITE);
+		return (None, None);
 	};
 
 	struct RawModeGuard;
@@ -599,65 +957,108 @@ fn query_terminal_colors() -> (i32, i32) {
 	let stdin = std::io::stdin();
 	let mut handle = stdin.lock();
 
-	let fg = query_osc_color(10, &mut handle);
+	let fg = query_fg
+		.then(|| query_osc_color(10, &mut handle))
+		.flatten();
 	let bg = query_osc_color(11, &mut handle);
 	drop(handle);
 
-	(fg.unwrap_or(MUPDF_BLACK), bg.unwrap_or(MUPDF_WHITE))
+	(fg, bg)
+}
+
+#[cfg(unix)]
+fn stdin_ready_within(fd: std::os::fd::RawFd, timeout_ms: i32) -> bool {
+	#[repr(C)]
+	struct PollFd {
+		fd: i32,
+		events: i16,
+		revents: i16
+	}
+	const POLLIN: i16 = 0x0001;
+
+	unsafe extern "C" {
+		fn poll(fds: *mut PollFd, nfds: u32, timeout: i32) -> i32;
+	}
+
+	let mut pfd = PollFd {
+		fd,
+		events: POLLIN,
+		revents: 0
+	};
+	// SAFETY: `pfd` is a valid pointer to a single initialized `PollFd` struct for the duration of the call.
+	let res = unsafe { poll(&raw mut pfd, 1, timeout_ms) };
+	res > 0 && (pfd.revents & POLLIN) != 0
 }
 
 fn query_osc_color(osc: u8, handle: &mut std::io::StdinLock<'_>) -> Option<i32> {
 	print!("\x1b]{osc};?\x1b\\");
 	std::io::stdout().flush().ok()?;
 
-	// response looks like "\u{1b}]10;rgb:rrrr/bbbb/gggg\u{1b}\\" or "\u{1b}]10;rgb:rr/bb/gg\u{1b}\\"
-	// or if osc is 11, "\u{1b}]11;rgb:rrrr/bbbb/gggg\u{1b}\\" or "\u{1b}]11;rgb:rr/bb/gg\u{1b}\\"
+	// Response looks like "\x1b]11;rgb:rrrr/gggg/bbbb\x1b\\" (ST) or "\x1b]11;rgb:rr/gg/bb\x07" (BEL).
+	// Read with a short timeout so terminals that do not support OSC 10/11 never hang.
+	let mut buf = Vec::with_capacity(32);
+	let mut byte = [0u8; 1];
 
-	// We expect the response to be either 19 or 25 bytes.
-	let mut response_buf = [0u8; 25];
+	#[cfg(unix)]
+	let fd = {
+		use std::os::fd::AsRawFd as _;
+		handle.as_raw_fd()
+	};
 
-	handle.read_exact(&mut response_buf[..19])
-		.inspect_err(|e| eprintln!("Couldn't get a response from your terminal for querying OSC {osc}; please file a bug with tdf with your terminal emulator (underlying err: {e})"))
-		.ok()?;
-
-	let two_digit_colors = response_buf[11] == b'/';
-
-	if !two_digit_colors {
-		handle.read_exact(&mut response_buf[19..])
-			.inspect_err(|e| eprintln!("Couldn't get a response from your terminal for querying OSC {osc}; please file a bug with tdf with your terminal emulator (underlying err: {e})"))
-			.ok()?;
+	while buf.len() < 64 {
+		#[cfg(unix)]
+		if !stdin_ready_within(fd, 150) {
+			break;
+		}
+		if handle.read_exact(&mut byte).is_err() {
+			break;
+		}
+		buf.push(byte[0]);
+		if byte[0] == 0x07 || (buf.len() >= 2 && buf[buf.len() - 2] == 0x1b && byte[0] == b'\\') {
+			break;
+		}
 	}
 
-	osc_response_buf_to_color(response_buf)
+	osc_response_to_color(&buf)
 }
 
-fn osc_response_buf_to_color(response_buf: [u8; 25]) -> Option<i32> {
-	fn parse(ascii_hex_bytes: &[u8]) -> Option<u8> {
-		let mut color = 0;
-
-		for byte in ascii_hex_bytes {
-			color = (color << 4)
-				+ (match byte {
-					b'0'..=b'9' => byte - b'0',
-					b'A'..=b'F' => byte - (b'A' - 10),
-					b'a'..=b'f' => byte - (b'a' - 10),
-					_ => return None
-				});
+fn osc_response_to_color(response: &[u8]) -> Option<i32> {
+	fn parse_channel(component: &[u8]) -> Option<u8> {
+		if component.is_empty() {
+			return None;
 		}
-
-		Some(color)
+		let mut value = 0u32;
+		for &b in component {
+			let digit = match b {
+				b'0'..=b'9' => u32::from(b - b'0'),
+				b'A'..=b'F' => u32::from(b - b'A' + 10),
+				b'a'..=b'f' => u32::from(b - b'a' + 10),
+				_ => return None
+			};
+			value = (value << 4) | digit;
+		}
+		let scaled = match component.len() {
+			1 => value * 17,
+			2 => value,
+			3 => value >> 4,
+			4 => value >> 8,
+			_ => return None
+		};
+		u8::try_from(scaled).ok()
 	}
 
-	let two_digit_colors = response_buf[11] == b'/';
+	// Find `rgb:` inside the OSC response payload.
+	let rgb_pos = response.windows(4).position(|w| w == b"rgb:")?;
+	let payload = &response[rgb_pos + 4..];
+	let end = payload
+		.iter()
+		.position(|&b| b == 0x07 || b == 0x1b)
+		.unwrap_or(payload.len());
+	let mut parts = payload[..end].split(|&b| b == b'/');
 
-	// this is minimimal validation.
-	// the response either has `rrrr/gggg/bbbb` or `rr/gg/bb` starting at byte 9.
-	// So we grab the first two digits out of the r, g, and b sections (since we can only support
-	// 8-bit colors with mupdf; we can't do the 16-bits that the terminal might respond with), we
-	// parse them, and we return it as an i32.
-	let r = parse(&response_buf[9..11])?;
-	let g = parse(&response_buf[if two_digit_colors { 12..14 } else { 14..16 }])?;
-	let b = parse(&response_buf[if two_digit_colors { 15..17 } else { 19..21 }])?;
+	let r = parse_channel(parts.next()?)?;
+	let g = parse_channel(parts.next()?)?;
+	let b = parse_channel(parts.next()?)?;
 
 	Some(i32::from_be_bytes([0, r, g, b]))
 }
@@ -735,12 +1136,17 @@ mod tests {
 
 	#[test]
 	fn osc_response_parsing() {
-		fn eq(bytes: [u8; 25], r: u8, g: u8, b: u8) {
-			let resp = osc_response_buf_to_color(bytes);
-			assert_eq!(resp, Some(i32::from_be_bytes([0, r, g, b])));
+		fn eq(bytes: &[u8], r: u8, g: u8, b: u8) {
+			let resp = osc_response_to_color(bytes);
+			assert_eq!(
+				resp,
+				Some(i32::from_be_bytes([0, r, g, b])),
+				"OSC response should parse RGB channels accurately"
+			);
 		}
 
-		eq(*b"\x1b]10;rgb:11/22/33\x1b\\000000", 0x11, 0x22, 0x33);
-		eq(*b"\x1b]11;rgb:aa11/23bf/fff0\x1b1", 0xaa, 0x23, 0xff);
+		eq(b"\x1b]10;rgb:11/22/33\x1b\\", 0x11, 0x22, 0x33);
+		eq(b"\x1b]11;rgb:aa11/23bf/fff0\x1b\\", 0xaa, 0x23, 0xff);
+		eq(b"\x1b]11;rgb:1e1e/1e1e/2e2e\x07", 0x1e, 0x1e, 0x2e);
 	}
 }

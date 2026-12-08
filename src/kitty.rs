@@ -80,7 +80,12 @@ pub async fn run_action<'es>(
 pub async fn do_shms_work(ev_stream: &mut EventStream) -> bool {
 	let img = DynamicImage::new_rgb8(1, 1);
 	let pid = std::process::id();
-	let shm_name = format!("tdf_test_{pid}");
+	let ts = std::time::SystemTime::now()
+		.duration_since(std::time::UNIX_EPOCH)
+		.unwrap_or_default()
+		.as_micros() as u64
+		& 0xF_FFFF;
+	let shm_name = format!("/tdf_q_{:x}_{ts:05x}", pid & 0xFFFF);
 
 	#[cfg(unix)]
 	let shm_name = &*shm_name;

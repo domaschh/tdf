@@ -10,7 +10,7 @@ use ratatui_image::{
 };
 use tdf::{
 	converter::{ConvertedPage, ConverterMsg, run_conversion_loop},
-	renderer::{RenderError, RenderInfo, RenderNotif, fill_default, start_rendering}
+	renderer::{ColorScheme, RenderError, RenderInfo, RenderNotif, fill_default, start_rendering}
 };
 
 pub fn handle_renderer_msg(
@@ -25,7 +25,12 @@ pub fn handle_renderer_msg(
 		}
 		Ok(RenderInfo::Page(info)) => to_converter_tx.send(ConverterMsg::AddImg(info)).unwrap(),
 		// We can ignore the these variants 'cause they're only used to send info to the TUI
-		Ok(RenderInfo::Reloaded | RenderInfo::SearchResults { .. }) => (),
+		Ok(
+			RenderInfo::Reloaded
+			| RenderInfo::SearchResults { .. }
+			| RenderInfo::Toc(_)
+			| RenderInfo::PageLinesBatch(_)
+		) => (),
 		Err(e) => panic!("Got error from renderer: {e:?}")
 	}
 }
@@ -102,8 +107,9 @@ pub fn start_rendering_loop(
 			cell_height_px,
 			cell_width_px,
 			tdf::PrerenderLimit::All,
-			black,
-			white
+			ColorScheme::standard(black, white),
+			0,
+			false
 		)
 	});
 
@@ -132,7 +138,8 @@ pub fn start_converting_loop(
 		picker,
 		prerender,
 		// just assume shms work for now, who cares
-		true
+		true,
+		0
 	));
 
 	let from_converter_rx = from_converter_rx.into_stream();

@@ -1,7 +1,10 @@
 use std::{borrow::Cow, io::stdout, num::NonZeroUsize};
 
 use crossterm::{
-	event::{Event, KeyCode, KeyModifiers, MouseEventKind},
+	event::{
+		Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, KeyboardEnhancementFlags,
+		MouseEventKind, PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags
+	},
 	execute,
 	terminal::{
 		BeginSynchronizedUpdate, EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode,
@@ -13,7 +16,7 @@ use ratatui::{
 	Frame,
 	layout::{Constraint, Flex, Layout, Position, Rect},
 	prelude::{Line, Text},
-	style::{Color, Style},
+	style::{Color, Modifier, Style},
 	symbols::border,
 	text::Span,
 	widgets::{Block, Borders, Clear, Padding, Paragraph, Wrap}
@@ -23,10 +26,104 @@ use ratatui_image::{FontSize, Image};
 use crate::{
 	FitOrFill,
 	converter::{ConvertedImage, MaybeTransferred},
+	fuzzy, keyboard_enhancement_enabled,
 	kitty::{KittyDisplay, KittyReadyToDisplay},
-	renderer::{RenderError, fill_default},
+	renderer::{PageText, RenderError, TocEntry, fill_default},
 	skip::Skip
 };
+
+const MAX_FULLTEXT_RESULTS: usize = 200;
+const MAX_JUMP_HISTORY: usize = 200;
+
+#[derive(Default)]
+struct JumpHistory {
+	back: Vec<usize>,
+	forward: Vec<usize>
+}
+
+impl JumpHistory {
+	fn record(&mut self, from_page: usize) {
+		if self.back.last().copied() != Some(from_page) {
+			self.back.push(from_page);
+			if self.back.len() > MAX_JUMP_HISTORY {
+				self.back.remove(0);
+			}
+		}
+		self.forward.clear();
+	}
+
+	fn back(&mut self, current_page: usize) -> Option<usize> {
+		while let Some(prev) = self.back.pop() {
+			if prev != current_page {
+				self.forward.push(current_page);
+				return Some(prev);
+			}
+		}
+		None
+	}
+
+	fn forward(&mut self, current_page: usize) -> Option<usize> {
+		while let Some(next) = self.forward.pop() {
+			if next != current_page {
+				self.back.push(current_page);
+				return Some(next);
+			}
+		}
+		None
+	}
+
+	fn clamp(&mut self, n_pages: usize) {
+		let max_page = n_pages.saturating_sub(1);
+		for p in &mut self.back {
+			*p = (*p).min(max_page);
+		}
+		for p in &mut self.forward {
+			*p = (*p).min(max_page);
+		}
+	}
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PopupMode {
+	Contents,
+	FullText
+}
+
+#[derive(Debug, Clone)]
+struct PopupItem {
+	page: usize,
+	depth: usize,
+	text: String,
+	score: i32,
+	matched_indices: Vec<usize>
+}
+
+struct FuzzyPopup {
+	mode: PopupMode,
+	query: String,
+	selected: usize,
+	scroll_offset: usize,
+	results: Vec<PopupItem>
+}
+
+#[derive(Default)]
+struct PageTextIndex {
+	pages: Vec<Option<Vec<String>>>,
+	indexed_count: usize,
+	requested: bool
+}
+
+impl PageTextIndex {
+	fn reset(&mut self, n_pages: usize) {
+		self.pages = vec![None; n_pages];
+		self.indexed_count = 0;
+		self.requested = false;
+	}
+
+	fn is_complete(&self) -> bool {
+		self.indexed_count >= self.pages.len()
+	}
+}
 
 pub struct Tui {
 	name: String,
@@ -37,9 +134,14 @@ pub struct Tui {
 	// jumping to a specific page
 	prev_msg: Option<BottomMessage>,
 	rendered: Vec<RenderedInfo>,
+	toc: Vec<TocEntry>,
+	text_index: PageTextIndex,
+	popup: Option<FuzzyPopup>,
+	history: JumpHistory,
 	page_constraints: PageConstraints,
 	showing_help_msg: bool,
 	is_kitty: bool,
+	resumed_from_saved: bool,
 	zoom: Option<Zoom>
 }
 
@@ -59,7 +161,8 @@ pub enum BottomMessage {
 	SearchResults(String),
 	Error(String),
 	Input(InputCommand),
-	Reloaded
+	Reloaded,
+	Resumed(usize)
 }
 
 pub enum InputCommand {
@@ -185,17 +288,28 @@ pub struct RenderLayout {
 
 impl Tui {
 	#[must_use]
-	pub fn new(name: String, max_wide: Option<NonZeroUsize>, r_to_l: bool, is_kitty: bool) -> Self {
+	pub fn new(
+		name: String,
+		max_wide: Option<NonZeroUsize>,
+		r_to_l: bool,
+		is_kitty: bool,
+		initial_page: usize
+	) -> Self {
 		Self {
 			name,
-			page: 0,
+			page: initial_page,
 			prev_msg: None,
 			bottom_msg: BottomMessage::Help,
 			last_render: LastRender::default(),
 			rendered: vec![],
+			toc: vec![],
+			text_index: PageTextIndex::default(),
+			popup: None,
+			history: JumpHistory::default(),
 			page_constraints: PageConstraints { max_wide, r_to_l },
 			showing_help_msg: false,
 			is_kitty,
+			resumed_from_saved: initial_page > 0,
 			zoom: None
 		}
 	}
@@ -385,6 +499,11 @@ impl Tui {
 		full_layout: &RenderLayout,
 		font_size: FontSize
 	) -> KittyDisplay<'s> {
+		if self.popup.is_some() {
+			self.render_fuzzy_popup(frame);
+			return KittyDisplay::ClearImages;
+		}
+
 		if self.showing_help_msg {
 			self.render_help_msg(frame);
 			return KittyDisplay::ClearImages;
@@ -420,9 +539,10 @@ impl Tui {
 			// See https://github.com/rust-lang/rfcs/blob/master/text/2094-nll.md#problem-case-3-conditional-control-flow-across-functions
 			// You can also rewrite this to just if an `if let` and run it under
 			// `RUSTFLAGS="-Zpolonius=next"` and see that it works
-			if self.rendered[self.page]
-				.img
-				.as_ref()
+			if self
+				.rendered
+				.get(self.page)
+				.and_then(|r| r.img.as_ref())
 				.is_some_and(|c| matches!(c, ConvertedImage::Kitty { .. }))
 			{
 				let Some(ConvertedImage::Kitty {
@@ -448,7 +568,10 @@ impl Tui {
 		// here we calculate how many pages can fit in the available area.
 		let mut test_area_w = img_area.width;
 		// go through our pages, starting at the first one we want to view
-		let mut page_sizes = self.rendered[self.page..]
+		let mut page_sizes = self
+			.rendered
+			.get_mut(self.page..)
+			.unwrap_or(&mut [])
 			.iter_mut()
 			// and get this to represent a count of how many we're looking at so far to render
 			.enumerate()
@@ -594,7 +717,79 @@ impl Tui {
 
 	pub fn set_n_pages(&mut self, n_pages: usize) {
 		fill_default(&mut self.rendered, n_pages);
-		self.page = self.page.min(n_pages - 1);
+		self.text_index.reset(n_pages);
+		self.page = if n_pages > 0 {
+			self.page.min(n_pages - 1)
+		} else {
+			0
+		};
+		self.history.clamp(n_pages);
+		if self.resumed_from_saved {
+			self.resumed_from_saved = false;
+			if self.page > 0 {
+				self.set_msg(MessageSetting::Some(BottomMessage::Resumed(self.page + 1)));
+			}
+		}
+		if self.popup.is_some() {
+			self.rebuild_popup_results(false);
+		}
+	}
+
+	#[must_use]
+	pub fn pages_shown(&self) -> usize {
+		self.last_render.pages_shown.max(1)
+	}
+
+	pub fn jump_to_page_remote(&mut self, page: usize) -> usize {
+		self.popup = None;
+		self.showing_help_msg = false;
+		let target = if self.rendered.is_empty() {
+			page
+		} else {
+			page.min(self.rendered.len() - 1)
+		};
+		self.set_page(target);
+		self.last_render.rect = Rect::default();
+		target
+	}
+
+	pub fn start_search_remote(&mut self, term: String) {
+		self.popup = None;
+		self.showing_help_msg = false;
+		if term.is_empty() {
+			self.set_msg(MessageSetting::Reset);
+		} else {
+			self.set_msg(MessageSetting::Some(BottomMessage::SearchResults(term)));
+		}
+		for img in &mut self.rendered {
+			img.num_results = None;
+		}
+		self.last_render.rect = Rect::default();
+	}
+
+	pub fn set_toc(&mut self, toc: Vec<TocEntry>) {
+		self.toc = toc;
+		if self.popup.is_some() {
+			self.rebuild_popup_results(true);
+		}
+	}
+
+	pub fn add_page_lines_batch(&mut self, batch: Vec<PageText>) -> bool {
+		for page_text in batch {
+			if let Some(slot) = self.text_index.pages.get_mut(page_text.page_num) {
+				if slot.is_none() {
+					self.text_index.indexed_count += 1;
+				}
+				*slot = Some(page_text.lines);
+			}
+		}
+
+		if self.popup.is_some() {
+			self.rebuild_popup_results(false);
+			true
+		} else {
+			false
+		}
 	}
 
 	pub fn page_ready(&mut self, img: ConvertedImage, page_num: usize, num_results: usize) {
@@ -640,7 +835,11 @@ impl Tui {
 		bottom_msg: &BottomMessage
 	) {
 		// use the extra space here to add some padding to the right side
-		let page_nums_text = format!("{} / {} ", page_num + 1, rendered.len());
+		let page_nums_text = if rendered.is_empty() {
+			String::new()
+		} else {
+			format!("{} / {} ", page_num + 1, rendered.len())
+		};
 
 		let top_block = Block::new()
 			// use this first title to add a bit of padding to the left side
@@ -711,7 +910,8 @@ impl Tui {
 					Color::Blue
 				)
 			}
-			BottomMessage::Reloaded => ("Document was reloaded!".into(), Color::Blue)
+			BottomMessage::Reloaded => ("Document was reloaded!".into(), Color::Blue),
+			BottomMessage::Resumed(page) => (format!("Resumed at page {page}").into(), Color::Blue)
 		};
 
 		let span = Span::styled(msg_str, Style::new().fg(color));
@@ -719,18 +919,59 @@ impl Tui {
 	}
 
 	pub fn handle_event(&mut self, ev: &Event) -> Option<InputAction> {
-		fn jump_to_page(page: &mut usize, rect: &mut Rect, new_page: usize) -> InputAction {
-			*page = new_page;
-			// Make sure we re-render
-			*rect = Rect::default();
-			InputAction::JumpingToPage(new_page)
-		}
-
 		let can_zoom = self.is_kitty && self.zoom.is_some();
 
 		match ev {
 			Event::Key(key) => {
+				if key.kind == KeyEventKind::Release {
+					return None;
+				}
+
+				if self.popup.is_some() {
+					return self.handle_popup_key(*key);
+				}
+
 				match key.code {
+					KeyCode::Char('c' | 'C') if key.modifiers.contains(KeyModifiers::CONTROL) =>
+						Some(InputAction::QuitApp),
+					KeyCode::Char('e' | 'E')
+						if key.modifiers.intersects(
+							KeyModifiers::SUPER
+								| KeyModifiers::META
+								| KeyModifiers::HYPER
+								| KeyModifiers::CONTROL
+								| KeyModifiers::ALT
+						) =>
+						Some(self.open_popup(PopupMode::Contents)),
+					KeyCode::Char('f' | 'F')
+						if key.modifiers.intersects(
+							KeyModifiers::SUPER
+								| KeyModifiers::META
+								| KeyModifiers::HYPER
+								| KeyModifiers::CONTROL
+						) =>
+						Some(self.open_popup(PopupMode::FullText)),
+					KeyCode::Char('[')
+						if key.modifiers.intersects(
+							KeyModifiers::SUPER
+								| KeyModifiers::META
+								| KeyModifiers::HYPER
+								| KeyModifiers::ALT
+						) =>
+						self.go_back(),
+					KeyCode::Char(']')
+						if key.modifiers.intersects(
+							KeyModifiers::SUPER
+								| KeyModifiers::META
+								| KeyModifiers::HYPER
+								| KeyModifiers::ALT
+								| KeyModifiers::CONTROL
+						) =>
+						self.go_forward(),
+					KeyCode::Char('o' | 'O') if key.modifiers.contains(KeyModifiers::CONTROL) =>
+						self.go_back(),
+					KeyCode::Char('i' | 'I') if key.modifiers.contains(KeyModifiers::CONTROL) =>
+						self.go_forward(),
 					KeyCode::Char(c)
 						if let BottomMessage::Input(InputCommand::Search(ref mut term)) =
 							self.bottom_msg =>
@@ -753,6 +994,9 @@ impl Tui {
 							InputAction::Redraw
 						}),
 					KeyCode::Char(c) => match c {
+						'e' => Some(self.open_popup(PopupMode::Contents)),
+						'[' => self.go_back(),
+						']' => self.go_forward(),
 						'l' => self.change_page(PageChange::Next, ChangeAmount::Single),
 						'j' => self.change_page(PageChange::Next, ChangeAmount::WholeScreen),
 						'h' => self.change_page(PageChange::Prev, ChangeAmount::Single),
@@ -778,7 +1022,7 @@ impl Tui {
 						'f' => Some(InputAction::Fullscreen),
 						// TODO: If we can't find one, then maybe like block until we've verified
 						// all the pages have been checked?
-						'n' if self.page < self.rendered.len() - 1 => self.rendered
+						'n' if self.page < self.rendered.len().saturating_sub(1) => self.rendered
 							[(self.page + 1)..]
 							.iter()
 							.enumerate()
@@ -788,7 +1032,8 @@ impl Tui {
 									.then_some(self.page + 1 + idx)
 							})
 							.map(|next_page| {
-								jump_to_page(&mut self.page, &mut self.last_render.rect, next_page)
+								self.set_page(next_page);
+								InputAction::JumpingToPage(next_page)
 							}),
 						'N' if self.page > 0 => self.rendered[..(self.page)]
 							.iter()
@@ -800,12 +1045,16 @@ impl Tui {
 									.then_some(self.page - (idx + 1))
 							})
 							.map(|prev_page| {
-								jump_to_page(&mut self.page, &mut self.last_render.rect, prev_page)
+								self.set_page(prev_page);
+								InputAction::JumpingToPage(prev_page)
 							}),
 						'z' if key.modifiers.contains(KeyModifiers::CONTROL) => {
 							// [todo] better error handling here?
 
 							let mut backend = stdout();
+							if keyboard_enhancement_enabled() {
+								_ = execute!(&mut backend, PopKeyboardEnhancementFlags);
+							}
 							execute!(
 								&mut backend,
 								LeaveAlternateScreen,
@@ -835,6 +1084,14 @@ impl Tui {
 								crossterm::event::EnableMouseCapture
 							)
 							.unwrap();
+							if keyboard_enhancement_enabled() {
+								_ = execute!(
+									&mut backend,
+									PushKeyboardEnhancementFlags(
+										KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES
+									)
+								);
+							}
 
 							self.last_render.rect = Rect::default();
 							Some(InputAction::Redraw)
@@ -941,6 +1198,20 @@ impl Tui {
 				}
 			}
 			Event::Mouse(mouse) => {
+				if self.popup.is_some() {
+					return match mouse.kind {
+						MouseEventKind::ScrollUp => {
+							self.move_popup_selection(-1);
+							Some(InputAction::Redraw)
+						}
+						MouseEventKind::ScrollDown => {
+							self.move_popup_selection(1);
+							Some(InputAction::Redraw)
+						}
+						_ => None
+					};
+				}
+
 				let mut handle_scroll = |mut direction: Direction| {
 					if can_zoom {
 						if mouse.modifiers.contains(KeyModifiers::CONTROL) {
@@ -998,10 +1269,33 @@ impl Tui {
 
 	fn set_page(&mut self, page: usize) {
 		if page != self.page {
+			let old = self.page;
+			self.history.record(old);
+			self.set_page_without_history(page);
+		}
+	}
+
+	fn set_page_without_history(&mut self, page: usize) {
+		if page != self.page {
 			// mark that we need to re-render the images
 			self.last_render.rect = Rect::default();
 			self.page = page;
+			if matches!(self.bottom_msg, BottomMessage::Resumed(_)) {
+				self.set_msg(MessageSetting::Pop);
+			}
 		}
+	}
+
+	fn go_back(&mut self) -> Option<InputAction> {
+		let target = self.history.back(self.page)?;
+		self.set_page_without_history(target);
+		Some(InputAction::JumpingToPage(target))
+	}
+
+	fn go_forward(&mut self) -> Option<InputAction> {
+		let target = self.history.forward(self.page)?;
+		self.set_page_without_history(target);
+		Some(InputAction::JumpingToPage(target))
 	}
 
 	// We have `msg` as optional so that if they reset it to none, it'll replace it with
@@ -1089,6 +1383,682 @@ impl Tui {
 			block_inner.y += u16::try_from(section_lines).unwrap();
 		}
 	}
+
+	fn open_popup(&mut self, mode: PopupMode) -> InputAction {
+		self.showing_help_msg = false;
+		self.popup = Some(FuzzyPopup {
+			mode,
+			query: String::new(),
+			selected: 0,
+			scroll_offset: 0,
+			results: Vec::new()
+		});
+		self.rebuild_popup_results(true);
+
+		let needs_index = !self.text_index.requested
+			&& !self.text_index.is_complete()
+			&& (mode == PopupMode::FullText || self.toc.is_empty());
+		if needs_index {
+			self.text_index.requested = true;
+			InputAction::RequestTextIndex
+		} else {
+			InputAction::Redraw
+		}
+	}
+
+	fn close_popup(&mut self) {
+		self.popup = None;
+		self.last_render.rect = Rect::default();
+	}
+
+	fn move_popup_selection(&mut self, delta: isize) {
+		let Some(popup) = self.popup.as_mut() else {
+			return;
+		};
+		if popup.results.is_empty() {
+			popup.selected = 0;
+			popup.scroll_offset = 0;
+			return;
+		}
+		let max_idx = popup.results.len() - 1;
+		popup.selected = if delta < 0 {
+			popup.selected.saturating_sub(delta.unsigned_abs())
+		} else {
+			popup.selected.saturating_add(delta as usize).min(max_idx)
+		};
+	}
+
+	fn handle_popup_key(&mut self, key: KeyEvent) -> Option<InputAction> {
+		let has_cmd_or_ctrl = key.modifiers.intersects(
+			KeyModifiers::SUPER | KeyModifiers::META | KeyModifiers::HYPER | KeyModifiers::CONTROL
+		);
+
+		match key.code {
+			KeyCode::Char('c' | 'C') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+				self.close_popup();
+				Some(InputAction::Redraw)
+			}
+			KeyCode::Esc => {
+				self.close_popup();
+				Some(InputAction::Redraw)
+			}
+			KeyCode::Char('e' | 'E')
+				if key.modifiers.intersects(
+					KeyModifiers::SUPER
+						| KeyModifiers::META
+						| KeyModifiers::HYPER
+						| KeyModifiers::CONTROL
+						| KeyModifiers::ALT
+				) =>
+			{
+				self.close_popup();
+				Some(InputAction::Redraw)
+			}
+			KeyCode::Char('f' | 'F') if has_cmd_or_ctrl => {
+				let already_fulltext = self
+					.popup
+					.as_ref()
+					.is_some_and(|p| p.mode == PopupMode::FullText);
+				if already_fulltext {
+					self.close_popup();
+					Some(InputAction::Redraw)
+				} else {
+					Some(self.switch_popup_mode(PopupMode::FullText))
+				}
+			}
+			KeyCode::Tab | KeyCode::BackTab => {
+				let next_mode = match self.popup.as_ref().map(|p| p.mode) {
+					Some(PopupMode::Contents) => PopupMode::FullText,
+					_ => PopupMode::Contents
+				};
+				Some(self.switch_popup_mode(next_mode))
+			}
+			KeyCode::Up => {
+				self.move_popup_selection(-1);
+				Some(InputAction::Redraw)
+			}
+			KeyCode::Down => {
+				self.move_popup_selection(1);
+				Some(InputAction::Redraw)
+			}
+			KeyCode::PageUp => {
+				self.move_popup_selection(-10);
+				Some(InputAction::Redraw)
+			}
+			KeyCode::PageDown => {
+				self.move_popup_selection(10);
+				Some(InputAction::Redraw)
+			}
+			KeyCode::Char('k' | 'p') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+				self.move_popup_selection(-1);
+				Some(InputAction::Redraw)
+			}
+			KeyCode::Char('j' | 'n') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+				self.move_popup_selection(1);
+				Some(InputAction::Redraw)
+			}
+			KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+				if let Some(popup) = self.popup.as_mut() {
+					popup.query.clear();
+					popup.selected = 0;
+					popup.scroll_offset = 0;
+				}
+				self.rebuild_popup_results(true);
+				Some(InputAction::Redraw)
+			}
+			KeyCode::Char('w') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+				if let Some(popup) = self.popup.as_mut() {
+					let trimmed_len = popup.query.trim_end().len();
+					popup.query.truncate(trimmed_len);
+					if let Some(last_space) = popup.query.rfind(char::is_whitespace) {
+						popup.query.truncate(last_space + 1);
+					} else {
+						popup.query.clear();
+					}
+					popup.selected = 0;
+					popup.scroll_offset = 0;
+				}
+				self.rebuild_popup_results(false);
+				Some(InputAction::Redraw)
+			}
+			KeyCode::Backspace => {
+				let changed = self
+					.popup
+					.as_mut()
+					.is_some_and(|p| p.query.pop().is_some());
+				if changed {
+					if let Some(popup) = self.popup.as_mut() {
+						popup.selected = 0;
+						popup.scroll_offset = 0;
+					}
+					self.rebuild_popup_results(false);
+				}
+				Some(InputAction::Redraw)
+			}
+			KeyCode::Enter => {
+				let chosen = self.popup.as_ref().and_then(|p| {
+					let item = p.results.get(p.selected)?;
+					Some((p.mode, p.query.trim().to_owned(), item.page))
+				});
+				self.close_popup();
+				let Some((mode, term, target_page)) = chosen else {
+					return Some(InputAction::Redraw);
+				};
+
+				self.set_page(target_page);
+				if mode == PopupMode::FullText && !term.is_empty() {
+					self.set_msg(MessageSetting::Some(BottomMessage::SearchResults(
+						term.clone()
+					)));
+					for img in &mut self.rendered {
+						img.num_results = None;
+					}
+					Some(InputAction::JumpAndSearch {
+						page: target_page,
+						term
+					})
+				} else {
+					Some(InputAction::JumpingToPage(target_page))
+				}
+			}
+			KeyCode::Char(c)
+				if !key.modifiers.intersects(
+					KeyModifiers::CONTROL | KeyModifiers::SUPER | KeyModifiers::ALT
+				) =>
+			{
+				if let Some(popup) = self.popup.as_mut() {
+					popup.query.push(c);
+					popup.selected = 0;
+					popup.scroll_offset = 0;
+				}
+				self.rebuild_popup_results(false);
+				Some(InputAction::Redraw)
+			}
+			_ => None
+		}
+	}
+
+	fn switch_popup_mode(&mut self, mode: PopupMode) -> InputAction {
+		if let Some(popup) = self.popup.as_mut() {
+			popup.mode = mode;
+			popup.selected = 0;
+			popup.scroll_offset = 0;
+		}
+		self.rebuild_popup_results(true);
+
+		if !self.text_index.requested && !self.text_index.is_complete() {
+			self.text_index.requested = true;
+			InputAction::RequestTextIndex
+		} else {
+			InputAction::Redraw
+		}
+	}
+
+	fn rebuild_popup_results(&mut self, select_current_page: bool) {
+		let Some(popup) = self.popup.as_mut() else {
+			return;
+		};
+
+		let query = popup.query.trim();
+		let mut items = Vec::new();
+
+		match popup.mode {
+			PopupMode::Contents => {
+				if !self.toc.is_empty() {
+					for entry in &self.toc {
+						if let Some(m) = fuzzy::fuzzy_match_title(query, &entry.title) {
+							items.push(PopupItem {
+								page: entry.page,
+								depth: entry.depth,
+								text: entry.title.clone(),
+								score: m.score,
+								matched_indices: m.matched_indices
+							});
+						}
+					}
+				} else {
+					for (page_num, maybe_lines) in self.text_index.pages.iter().enumerate() {
+						let heading = maybe_lines
+							.as_deref()
+							.and_then(|lines| lines.first())
+							.cloned()
+							.unwrap_or_else(|| format!("Page {}", page_num + 1));
+						if let Some(m) = fuzzy::fuzzy_match_title(query, &heading) {
+							items.push(PopupItem {
+								page: page_num,
+								depth: 0,
+								text: heading,
+								score: m.score,
+								matched_indices: m.matched_indices
+							});
+						}
+					}
+				}
+
+				if !query.is_empty() {
+					items.sort_by(|a, b| b.score.cmp(&a.score).then_with(|| a.page.cmp(&b.page)));
+				}
+			}
+			PopupMode::FullText => {
+				if !query.is_empty() {
+					for (page_num, maybe_lines) in self.text_index.pages.iter().enumerate() {
+						let Some(lines) = maybe_lines.as_deref() else {
+							continue;
+						};
+						for line in lines {
+							if let Some(m) = fuzzy::fuzzy_match_line(query, line) {
+								items.push(PopupItem {
+									page: page_num,
+									depth: 0,
+									text: line.clone(),
+									score: m.score,
+									matched_indices: m.matched_indices
+								});
+							}
+						}
+					}
+					items.sort_by(|a, b| b.score.cmp(&a.score).then_with(|| a.page.cmp(&b.page)));
+					items.truncate(MAX_FULLTEXT_RESULTS);
+				}
+			}
+		}
+
+		popup.results = items;
+
+		if popup.results.is_empty() {
+			popup.selected = 0;
+			popup.scroll_offset = 0;
+		} else if select_current_page && popup.mode == PopupMode::Contents && query.is_empty() {
+			// Pre-select the section matching or immediately preceding the current page.
+			let best_idx = popup
+				.results
+				.iter()
+				.enumerate()
+				.rev()
+				.find(|(_, item)| item.page <= self.page)
+				.map_or(0, |(idx, _)| idx);
+			popup.selected = best_idx;
+		} else if popup.selected >= popup.results.len() {
+			popup.selected = popup.results.len() - 1;
+		}
+	}
+
+	fn render_fuzzy_popup(&mut self, frame: &mut Frame<'_>) {
+		let frame_area = frame.area();
+		frame.render_widget(Clear, frame_area);
+
+		let Some(popup) = self.popup.as_mut() else {
+			return;
+		};
+
+		let popup_w = ((u32::from(frame_area.width) * 4) / 5)
+			.clamp(40, 120)
+			.min(u32::from(frame_area.width)) as u16;
+		let popup_h = ((u32::from(frame_area.height) * 4) / 5)
+			.clamp(12, 40)
+			.min(u32::from(frame_area.height)) as u16;
+
+		let horiz = Layout::horizontal([
+			Constraint::Fill(1),
+			Constraint::Length(popup_w),
+			Constraint::Fill(1)
+		])
+		.split(frame_area);
+		let vert = Layout::vertical([
+			Constraint::Fill(1),
+			Constraint::Length(popup_h),
+			Constraint::Fill(1)
+		])
+		.split(horiz[1]);
+		let popup_area = vert[1];
+
+		let (contents_label, fulltext_label) = match popup.mode {
+			PopupMode::Contents => (
+				Span::styled(
+					" [Contents] ",
+					Style::new().fg(Color::Black).bg(Color::Cyan).add_modifier(Modifier::BOLD)
+				),
+				Span::styled("  Full PDF  ", Style::new().fg(Color::DarkGray))
+			),
+			PopupMode::FullText => (
+				Span::styled("  Contents  ", Style::new().fg(Color::DarkGray)),
+				Span::styled(
+					" [Full PDF] ",
+					Style::new().fg(Color::Black).bg(Color::Cyan).add_modifier(Modifier::BOLD)
+				)
+			)
+		};
+
+		let outer_block = Block::new()
+			.title_top(Line::from(vec![
+				Span::raw(" "),
+				contents_label,
+				Span::raw(" "),
+				fulltext_label,
+				Span::raw(" ")
+			]))
+			.title_bottom(
+				Line::from(Span::styled(
+					" Tab: switch mode • ↑/↓: select • Enter: jump • Esc: close ",
+					Style::new().fg(Color::DarkGray)
+				))
+				.centered()
+			)
+			.borders(Borders::ALL)
+			.border_set(border::ROUNDED)
+			.border_style(Style::new().fg(Color::Blue))
+			.padding(Padding::horizontal(1));
+
+		let inner = outer_block.inner(popup_area);
+		frame.render_widget(outer_block, popup_area);
+
+		let sections = Layout::vertical([
+			Constraint::Length(3),
+			Constraint::Fill(1),
+			Constraint::Length(1)
+		])
+		.split(inner);
+
+		let total_pages = self.text_index.pages.len();
+		let indexing_status = if total_pages > 0 && !self.text_index.is_complete() {
+			format!(
+				" Indexing {}% ",
+				(self.text_index.indexed_count * 100) / total_pages
+			)
+		} else {
+			String::new()
+		};
+
+		let search_title = match popup.mode {
+			PopupMode::Contents if !self.toc.is_empty() => " Fuzzy Filter Contents ",
+			PopupMode::Contents => " Fuzzy Filter Pages (no PDF outline) ",
+			PopupMode::FullText => " Fuzzy Search Whole PDF "
+		};
+
+		let mut input_block = Block::new()
+			.title_top(Span::styled(search_title, Style::new().fg(Color::Cyan)))
+			.borders(Borders::ALL)
+			.border_set(border::ROUNDED)
+			.border_style(Style::new().fg(Color::Cyan));
+		if !indexing_status.is_empty() {
+			input_block = input_block.title_top(
+				Span::styled(indexing_status, Style::new().fg(Color::Yellow))
+					.into_right_aligned_line()
+			);
+		}
+
+		let input_line = Line::from(vec![
+			Span::styled(" > ", Style::new().fg(Color::Cyan).add_modifier(Modifier::BOLD)),
+			Span::raw(popup.query.as_str()),
+			Span::styled("█", Style::new().fg(Color::Cyan))
+		]);
+		frame.render_widget(Paragraph::new(input_line).block(input_block), sections[0]);
+
+		let list_area = sections[1];
+		let visible_rows = usize::from(list_area.height);
+
+		if visible_rows > 0 {
+			if popup.selected < popup.scroll_offset {
+				popup.scroll_offset = popup.selected;
+			} else if popup.selected >= popup.scroll_offset + visible_rows {
+				popup.scroll_offset = popup.selected + 1 - visible_rows;
+			}
+		}
+
+		if popup.results.is_empty() {
+			let empty_msg = match popup.mode {
+				PopupMode::FullText if popup.query.trim().is_empty() => format!(
+					"Type to fuzzy-search across all {} pages (supports typos & multi-word queries).",
+					self.rendered.len()
+				),
+				PopupMode::FullText if !self.text_index.is_complete() =>
+					"Indexing PDF text... results will appear as pages finish indexing.".into(),
+				_ => "No matches found.".into()
+			};
+			frame.render_widget(
+				Paragraph::new(Span::styled(empty_msg, Style::new().fg(Color::DarkGray)))
+					.wrap(Wrap { trim: true }),
+				list_area
+			);
+		} else {
+			let row_width = usize::from(list_area.width);
+			let lines: Vec<Line<'_>> = popup
+				.results
+				.iter()
+				.enumerate()
+				.skip(popup.scroll_offset)
+				.take(visible_rows)
+				.map(|(idx, item)| {
+					let is_selected = idx == popup.selected;
+					format_popup_row(item, popup.mode, is_selected, row_width)
+				})
+				.collect();
+			frame.render_widget(Paragraph::new(lines), list_area);
+		}
+
+		let footer_text = match popup.mode {
+			PopupMode::Contents => {
+				let total = if self.toc.is_empty() {
+					self.text_index.pages.len()
+				} else {
+					self.toc.len()
+				};
+				format!(
+					"{} / {total} items • current page {}",
+					popup.results.len(),
+					self.page + 1
+				)
+			}
+			PopupMode::FullText => {
+				if popup.query.trim().is_empty() {
+					format!(
+						"{} / {total_pages} pages indexed",
+						self.text_index.indexed_count
+					)
+				} else {
+					let capped = if popup.results.len() >= MAX_FULLTEXT_RESULTS {
+						"+"
+					} else {
+						""
+					};
+					format!(
+						"{}{capped} matches • {} / {total_pages} pages indexed",
+						popup.results.len(),
+						self.text_index.indexed_count
+					)
+				}
+			}
+		};
+		frame.render_widget(
+			Paragraph::new(Span::styled(footer_text, Style::new().fg(Color::Blue))),
+			sections[2]
+		);
+	}
+}
+
+fn format_popup_row(
+	item: &PopupItem,
+	mode: PopupMode,
+	is_selected: bool,
+	row_width: usize
+) -> Line<'_> {
+	let base_style = if is_selected {
+		Style::new().bg(Color::DarkGray).fg(Color::White)
+	} else {
+		Style::new()
+	};
+	let match_style = if is_selected {
+		Style::new()
+			.bg(Color::DarkGray)
+			.fg(Color::Yellow)
+			.add_modifier(Modifier::BOLD)
+	} else {
+		Style::new().fg(Color::Yellow).add_modifier(Modifier::BOLD)
+	};
+	let page_style = if is_selected {
+		Style::new()
+			.bg(Color::DarkGray)
+			.fg(Color::Cyan)
+			.add_modifier(Modifier::BOLD)
+	} else {
+		Style::new().fg(Color::Cyan)
+	};
+
+	let prefix = if is_selected { "▸ " } else { "  " };
+	let page_label = format!("p. {}", item.page + 1);
+
+	let mut spans = Vec::new();
+	spans.push(Span::styled(prefix, page_style));
+
+	match mode {
+		PopupMode::Contents => {
+			let indent_len = (item.depth * 2).min(12);
+			let indent = " ".repeat(indent_len);
+			if !indent.is_empty() {
+				spans.push(Span::styled(indent, base_style));
+			}
+
+			let reserved = 2 + indent_len + page_label.len() + 2;
+			let max_text_chars = row_width.saturating_sub(reserved).max(8);
+			let (display_text, adjusted_matches) =
+				slice_text_window(&item.text, &item.matched_indices, max_text_chars, false);
+			let text_len = display_text.chars().count();
+			push_highlighted_spans(
+				&mut spans,
+				&display_text,
+				&adjusted_matches,
+				base_style,
+				match_style
+			);
+
+			let used = 2 + indent_len + text_len + page_label.len();
+			let pad = row_width.saturating_sub(used).max(1);
+			spans.push(Span::styled(" ".repeat(pad), base_style));
+			spans.push(Span::styled(page_label, page_style));
+		}
+		PopupMode::FullText => {
+			let padded_page = format!("{page_label:>6} ");
+			let sep = "│ ";
+			let reserved = 2 + padded_page.len() + 2;
+			let max_text_chars = row_width.saturating_sub(reserved).max(8);
+
+			spans.push(Span::styled(padded_page, page_style));
+			spans.push(Span::styled(
+				sep,
+				if is_selected {
+					Style::new().bg(Color::DarkGray).fg(Color::Gray)
+				} else {
+					Style::new().fg(Color::DarkGray)
+				}
+			));
+
+			let (display_text, adjusted_matches) =
+				slice_text_window(&item.text, &item.matched_indices, max_text_chars, true);
+			let text_len = display_text.chars().count();
+			push_highlighted_spans(
+				&mut spans,
+				&display_text,
+				&adjusted_matches,
+				base_style,
+				match_style
+			);
+
+			let used = 2 + 7 + 2 + text_len;
+			if is_selected && row_width > used {
+				spans.push(Span::styled(" ".repeat(row_width - used), base_style));
+			}
+		}
+	}
+
+	Line::from(spans)
+}
+
+fn slice_text_window(
+	text: &str,
+	matched_indices: &[usize],
+	max_chars: usize,
+	center_on_match: bool
+) -> (String, Vec<usize>) {
+	let chars: Vec<char> = text.chars().collect();
+	if chars.len() <= max_chars {
+		return (text.to_owned(), matched_indices.to_vec());
+	}
+
+	let first_match = matched_indices.first().copied().unwrap_or(0);
+	let start = if center_on_match && first_match > max_chars / 3 {
+		first_match
+			.saturating_sub(max_chars / 3)
+			.min(chars.len().saturating_sub(max_chars))
+	} else {
+		0
+	};
+
+	let has_prefix_ellipsis = start > 0;
+	let usable = max_chars.saturating_sub(usize::from(has_prefix_ellipsis) + 1);
+	let end = (start + usable).min(chars.len());
+	let has_suffix_ellipsis = end < chars.len();
+
+	let mut out = String::with_capacity(max_chars + 4);
+	let offset = usize::from(has_prefix_ellipsis);
+	if has_prefix_ellipsis {
+		out.push('…');
+	}
+	for &ch in &chars[start..end] {
+		out.push(ch);
+	}
+	if has_suffix_ellipsis {
+		out.push('…');
+	}
+
+	let adjusted = matched_indices
+		.iter()
+		.copied()
+		.filter(|&idx| idx >= start && idx < end)
+		.map(|idx| idx - start + offset)
+		.collect();
+
+	(out, adjusted)
+}
+
+fn push_highlighted_spans(
+	spans: &mut Vec<Span<'_>>,
+	text: &str,
+	matched_indices: &[usize],
+	base_style: Style,
+	match_style: Style
+) {
+	let mut buf = String::new();
+	let mut current_is_match = false;
+	let mut match_cursor = 0usize;
+
+	for (idx, ch) in text.chars().enumerate() {
+		while match_cursor < matched_indices.len() && matched_indices[match_cursor] < idx {
+			match_cursor += 1;
+		}
+		let is_match = matched_indices
+			.get(match_cursor)
+			.is_some_and(|&m| m == idx);
+
+		if idx > 0 && is_match != current_is_match {
+			let style = if current_is_match {
+				match_style
+			} else {
+				base_style
+			};
+			spans.push(Span::styled(std::mem::take(&mut buf), style));
+		}
+		current_is_match = is_match;
+		buf.push(ch);
+	}
+
+	if !buf.is_empty() {
+		let style = if current_is_match {
+			match_style
+		} else {
+			base_style
+		};
+		spans.push(Span::styled(buf, style));
+	}
 }
 
 static HELP_PAGE: &str = "\
@@ -1100,12 +2070,18 @@ q, esc:
     Quit
 g:
     Go to specific page (type numbers after 'g')
+cmd+e, ctrl+e, e:
+    Fuzzy search contents / outline (Tab switches to whole-PDF search)
+cmd+f, ctrl+f:
+    Fuzzy search across whole PDF
+cmd+[, cmd+], [, ], ctrl+o:
+    Go back/forward in page history
 /:
-    Search
+    Fuzzy search & highlight in PDF
 n, N:
     Next/Previous search result
 i:
-    Invert colors
+    Toggle transparent dark mode
 f:
     Remove borders/fullscreen
 ?:
@@ -1133,7 +2109,9 @@ r:
 pub enum InputAction {
 	Redraw,
 	JumpingToPage(usize),
+	JumpAndSearch { page: usize, term: String },
 	Search(String),
+	RequestTextIndex,
 	QuitApp,
 	Invert,
 	Rotate,
@@ -1158,4 +2136,192 @@ pub enum MessageSetting {
 	Default,
 	Reset,
 	Pop
+}
+
+#[cfg(test)]
+mod tests {
+	use crossterm::event::{KeyEvent, KeyEventKind, KeyEventState};
+
+	use super::*;
+
+	#[test]
+	fn initial_page_clamps_and_shows_resumed_notice() {
+		let mut tui = Tui::new("test.pdf".into(), None, false, false, 40);
+		assert_eq!(tui.page, 40, "should start at requested initial page");
+
+		// Document shrank to 10 pages; should clamp to last valid page (index 9 -> page 10)
+		tui.set_n_pages(10);
+		assert_eq!(tui.page, 9, "page should clamp to n_pages - 1");
+		assert!(
+			matches!(tui.bottom_msg, BottomMessage::Resumed(10)),
+			"should show resumed notice for clamped page"
+		);
+
+		// Turning a page should dismiss the resumed notice
+		let left = Event::Key(KeyEvent {
+			code: KeyCode::Char('h'),
+			modifiers: KeyModifiers::NONE,
+			kind: KeyEventKind::Press,
+			state: KeyEventState::NONE
+		});
+		let action = tui.handle_event(&left);
+		assert!(
+			matches!(action, Some(InputAction::JumpingToPage(8))),
+			"moving left should jump to page index 8"
+		);
+		assert!(
+			matches!(tui.bottom_msg, BottomMessage::Help),
+			"resumed notice should pop back to help on page turn"
+		);
+	}
+
+	#[test]
+	fn cmd_e_popup_fuzzy_filters_toc_and_full_pdf() {
+		let mut tui = Tui::new("book.pdf".into(), None, false, false, 0);
+		tui.set_n_pages(5);
+		tui.set_toc(vec![
+			TocEntry {
+				title: "Chapter 1: Introduction".into(),
+				page: 0,
+				depth: 0
+			},
+			TocEntry {
+				title: "Chapter 2: Algebraic Topology".into(),
+				page: 3,
+				depth: 0
+			}
+		]);
+		tui.add_page_lines_batch(vec![
+			PageText {
+				page_num: 1,
+				lines: vec!["Fundamental groups and covering spaces".into()]
+			},
+			PageText {
+				page_num: 4,
+				lines: vec!["Homology groups of manifolds".into()]
+			}
+		]);
+
+		let key = |code, modifiers| {
+			Event::Key(KeyEvent {
+				code,
+				modifiers,
+				kind: KeyEventKind::Press,
+				state: KeyEventState::NONE
+			})
+		};
+
+		// Cmd+E opens fuzzy contents popup
+		let opened = tui.handle_event(&key(KeyCode::Char('e'), KeyModifiers::SUPER));
+		assert!(
+			matches!(opened, Some(InputAction::Redraw)),
+			"Cmd+E should open popup"
+		);
+		assert!(tui.popup.is_some(), "popup should be active");
+
+		// Fuzzy-type "topolgy" (with typo!) to filter TOC
+		for ch in "topolgy".chars() {
+			tui.handle_event(&key(KeyCode::Char(ch), KeyModifiers::NONE));
+		}
+		assert_eq!(
+			tui.popup.as_ref().map(|p| p.results.len()),
+			Some(1),
+			"typo query should match Algebraic Topology"
+		);
+
+		// Press Enter to jump to page 3
+		let jump = tui.handle_event(&key(KeyCode::Enter, KeyModifiers::NONE));
+		assert!(
+			matches!(jump, Some(InputAction::JumpingToPage(3))),
+			"Enter should jump to selected TOC page"
+		);
+		assert!(tui.popup.is_none(), "popup should close after Enter");
+
+		// Open popup again, press Tab to switch to Full PDF mode, search "fndmntl" / "fundmental"
+		tui.handle_event(&key(KeyCode::Char('e'), KeyModifiers::CONTROL));
+		tui.handle_event(&key(KeyCode::Tab, KeyModifiers::NONE));
+		for ch in "fundmental".chars() {
+			tui.handle_event(&key(KeyCode::Char(ch), KeyModifiers::NONE));
+		}
+		assert_eq!(
+			tui.popup.as_ref().map(|p| p.results.len()),
+			Some(1),
+			"whole-PDF fuzzy search should find page 1 with typo tolerance"
+		);
+		let jump_search = tui.handle_event(&key(KeyCode::Enter, KeyModifiers::NONE));
+		assert!(
+			matches!(
+				jump_search,
+				Some(InputAction::JumpAndSearch { page: 1, .. })
+			),
+			"Enter in Full PDF mode should jump to page 1 and highlight query"
+		);
+	}
+
+	#[test]
+	fn cmd_brackets_navigate_back_and_forward() {
+		let mut tui = Tui::new("book.pdf".into(), None, false, false, 0);
+		tui.set_n_pages(50);
+
+		let key = |code, modifiers| {
+			Event::Key(KeyEvent {
+				code,
+				modifiers,
+				kind: KeyEventKind::Press,
+				state: KeyEventState::NONE
+			})
+		};
+
+		// Jump 0 -> 10 -> 30
+		tui.set_page(10);
+		tui.set_page(30);
+		assert_eq!(tui.page, 30, "should be on page 30");
+
+		// Cmd+[ goes back to 10, then 0
+		assert!(
+			matches!(
+				tui.handle_event(&key(KeyCode::Char('['), KeyModifiers::SUPER)),
+				Some(InputAction::JumpingToPage(10))
+			),
+			"first Cmd+[ should go back to 10"
+		);
+		assert!(
+			matches!(
+				tui.handle_event(&key(KeyCode::Char('['), KeyModifiers::SUPER)),
+				Some(InputAction::JumpingToPage(0))
+			),
+			"second Cmd+[ should go back to 0"
+		);
+		assert!(
+			tui.handle_event(&key(KeyCode::Char('['), KeyModifiers::SUPER))
+				.is_none(),
+			"no further back history should return None"
+		);
+
+		// Cmd+] goes forward to 10, then 30
+		assert!(
+			matches!(
+				tui.handle_event(&key(KeyCode::Char(']'), KeyModifiers::SUPER)),
+				Some(InputAction::JumpingToPage(10))
+			),
+			"first Cmd+] should go forward to 10"
+		);
+		assert!(
+			matches!(
+				tui.handle_event(&key(KeyCode::Char(']'), KeyModifiers::SUPER)),
+				Some(InputAction::JumpingToPage(30))
+			),
+			"second Cmd+] should go forward to 30"
+		);
+
+		// Navigating to a new page after going back clears forward history
+		tui.handle_event(&key(KeyCode::Char('['), KeyModifiers::NONE));
+		assert_eq!(tui.page, 10, "plain [ should also go back");
+		tui.set_page(25);
+		assert!(
+			tui.handle_event(&key(KeyCode::Char(']'), KeyModifiers::SUPER))
+				.is_none(),
+			"forward history should clear after branching to a new page"
+		);
+	}
 }
